@@ -62,7 +62,12 @@ export type ToastTone = "good" | "bad" | "info";
 
 /** Static data the minimap draws once. */
 export interface MapData {
-  outline: readonly Point[];
+  roads: readonly { points: readonly Point[]; width: number }[];
+  junctions: readonly Point[];
+  /** Shoreline from north to south; water lies to its west. */
+  shore: readonly Point[];
+  /** Centre of the stupa. */
+  landmark: Point;
   labels: readonly (Point & { text: string })[];
 }
 
@@ -94,4 +99,8 @@ export interface Speedbreaker extends BoxCollider {
   height: number;
 }
 
-export type ZoneName = "ZERO MILE" | "SITABULDI MARKET" | "FUTALA LAKE";
+export type ZoneName =
+  | "ZERO MILE"
+  | "SITABULDI MARKET"
+  | "FUTALA LAKE"
+  | "DEEKSHABHOOMI";

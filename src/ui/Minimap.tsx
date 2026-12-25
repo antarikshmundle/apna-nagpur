@@ -1,5 +1,5 @@
 import { useEffect, useImperativeHandle, useRef, type Ref } from "react";
-import type { HudStats, MapData } from "@/types";
+import type { HudStats, MapData, Point } from "@/types";
 
 export interface MinimapHandle {
   draw(stats: HudStats): void;
@@ -10,7 +10,7 @@ interface MinimapProps {
   map: MapData;
 }
 
-const PADDING = 16;
+const PADDING = 11;
 const TARGET_COLORS = { pickup: "#ff4a36", dropoff: "#1fd488" };
 
 /** Everything that depends on the canvas size, prepared once per resize. */
@@ -23,7 +23,7 @@ interface Layout {
 }
 
 /**
- * North-up map of the loop. The outline is painted once to an off-screen
+ * North-up map of the city. The street grid is painted once to an off-screen
  * canvas; each update only stamps it and adds the arrow and target.
  */
 export function Minimap({ ref, map }: MinimapProps) {
@@ -72,7 +72,7 @@ export function Minimap({ ref, map }: MinimapProps) {
           ctx.globalAlpha = 1;
         }
 
-        // Clamped, so riders off the loop still show at the edge.
+        // Clamped, so riders off the map still show at the edge.
         const clamp = (value: number) => Math.min(Math.max(value, 8), size - 8);
         ctx.translate(clamp(toX(x)), clamp(toY(z)));
         // West (+X) is drawn to the left, which mirrors the turning sense.
@@ -97,7 +97,7 @@ export function Minimap({ ref, map }: MinimapProps) {
     <canvas
       ref={canvasRef}
       role="img"
-      aria-label="Map of the Nagpur loop"
+      aria-label="Map of Nagpur"
       className="size-36 rounded-2xl bg-night/75 max-md:size-28"
     />
   );
@@ -111,8 +111,9 @@ function createLayout(canvas: HTMLCanvasElement, map: MapData): Layout | null {
   const background = document.createElement("canvas");
   background.width = background.height = canvas.width;
 
-  const xs = map.outline.map((point) => point.x);
-  const zs = map.outline.map((point) => point.z);
+  const points = map.roads.flatMap((road) => road.points);
+  const xs = points.map((point) => point.x);
+  const zs = points.map((point) => point.z);
   const [minX, maxX] = [Math.min(...xs), Math.max(...xs)];
   const [minZ, maxZ] = [Math.min(...zs), Math.max(...zs)];
   const scale = (size - PADDING * 2) / Math.max(maxX - minX, maxZ - minZ);
@@ -123,20 +124,53 @@ function createLayout(canvas: HTMLCanvasElement, map: MapData): Layout | null {
   const ctx = background.getContext("2d");
   if (!ctx) return null;
   ctx.scale(ratio, ratio);
+  const trace = (line: readonly Point[]) => {
+    for (const { x, z } of line) ctx.lineTo(toX(x), toY(z));
+  };
+
   ctx.beginPath();
-  for (const { x, z } of map.outline) ctx.lineTo(toX(x), toY(z));
+  ctx.roundRect(0, 0, size, size, 16);
+  ctx.clip();
+  const { shore, landmark } = map;
+  ctx.beginPath();
+  ctx.moveTo(0, toY(shore[0].z));
+  trace(shore);
+  ctx.lineTo(0, toY(shore[shore.length - 1].z));
   ctx.closePath();
-  ctx.lineJoin = "round";
-  ctx.strokeStyle = "rgba(255,255,255,0.28)";
-  ctx.lineWidth = 7;
-  ctx.stroke();
-  ctx.strokeStyle = "#ff8f2b";
-  ctx.lineWidth = 2.5;
-  ctx.stroke();
+  ctx.fillStyle = "#3f86a8";
+  ctx.fill();
+
+  // Casing first, then the streets, so crossings join up without seams.
+  ctx.lineJoin = ctx.lineCap = "round";
+  for (const [color, grow] of [["rgba(0,0,0,0.55)", 2.4], ["#ffb26b", 0]] as const) {
+    ctx.strokeStyle = color;
+    for (const { points: line, width } of map.roads) {
+      ctx.beginPath();
+      trace(line);
+      ctx.lineWidth = Math.max(width * scale, 1.2) + grow;
+      ctx.stroke();
+    }
+  }
+  ctx.fillStyle = "#ffe3c2";
+  for (const { x, z } of map.junctions) {
+    ctx.beginPath();
+    ctx.arc(toX(x), toY(z), 2.4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // The stupa, as a little dome.
   ctx.fillStyle = "#ffffff";
-  ctx.font = `700 11px ${getComputedStyle(canvas).fontFamily}`;
+  ctx.beginPath();
+  ctx.arc(toX(landmark.x), toY(landmark.z) + 2, 5, Math.PI, 0);
+  ctx.fill();
+
+  ctx.font = `800 11px ${getComputedStyle(canvas).fontFamily}`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  for (const { x, z, text } of map.labels) ctx.fillText(text, toX(x), toY(z));
+  ctx.strokeStyle = "rgba(20,17,15,0.85)";
+  ctx.lineWidth = 3;
+  for (const { x, z, text } of map.labels) {
+    ctx.strokeText(text, toX(x), toY(z));
+    ctx.fillText(text, toX(x), toY(z));
+  }
   return { size, ratio, background, toX, toY };
 }

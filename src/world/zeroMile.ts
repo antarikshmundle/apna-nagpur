@@ -2,18 +2,21 @@ import {
   BoxGeometry,
   ConeGeometry,
   CylinderGeometry,
+  IcosahedronGeometry,
   Mesh,
   MeshBasicMaterial,
   MeshLambertMaterial,
   RepeatWrapping,
+  TorusGeometry,
 } from "three";
 import { createCanvasTexture } from "@/engine/canvasTexture";
 import { MeshBatcher } from "@/engine/MeshBatcher";
-import { addSign, box, post, type WorldContext } from "./context";
+import { addSign, box, post, tint, type WorldContext } from "./context";
 
-export const ISLAND_RADIUS = 7;
+const ISLAND_RADIUS = 8.6;
+const FENCE_RADIUS = 8.1;
 
-/** Zone 1: the Zero Mile Stone on its roundabout at the origin. */
+/** The heart of Zone A: the Zero Mile Stone on its roundabout at the origin. */
 export function buildZeroMile(ctx: WorldContext): void {
   const { root } = ctx;
   const batch = new MeshBatcher();
@@ -100,14 +103,38 @@ export function buildZeroMile(ctx: WorldContext): void {
   addSign(ctx, batch, "zeroMile", 3.2, [0, 1.35, -5], Math.PI);
   batch.add(ctx.solid, post(0.045, 1.9, 0x4a4f52), [-4, 1.1, -3.95]);
   addSign(ctx, batch, "pce", 1.7, [-4, 1.95, -4], Math.PI + 0.35);
-  // Low hedge blocks frame the lawn.
+  // Low fence around the garden: posts joined by a double rail.
+  for (const y of [0.62, 0.86])
+    batch.add(
+      ctx.solid,
+      tint(new TorusGeometry(FENCE_RADIUS, 0.025, 4, 64), 0xe8dcc4),
+      [0, y, 0],
+      [Math.PI / 2, 0, 0],
+    );
+  for (let i = 0; i < 28; i++) {
+    const angle = (i / 28) * Math.PI * 2;
+    batch.add(ctx.solid, post(0.05, 0.66, 0xe8dcc4, 6), [
+      Math.sin(angle) * FENCE_RADIUS,
+      0.62,
+      Math.cos(angle) * FENCE_RADIUS,
+    ]);
+  }
+  // Marigold beds and low hedge blocks frame the lawn.
+  for (let i = 0; i < 40; i++) {
+    const angle = (i / 40) * Math.PI * 2;
+    batch.add(
+      ctx.solid,
+      tint(new IcosahedronGeometry(0.2, 0), i % 2 ? 0xf59a12 : 0xf7c51e),
+      [Math.sin(angle) * 7.55, 0.44, Math.cos(angle) * 7.55],
+    );
+  }
   for (let i = 0; i < 12; i++) {
     const angle = ((i + 0.5) / 12) * Math.PI * 2;
     if (Math.cos(angle) < -0.6) continue; // Keep the boards visible.
     batch.add(
       ctx.solid,
       box(1.5, 0.5, 0.5, 0x4c6b2d),
-      [Math.sin(angle) * 5.8, 0.55, Math.cos(angle) * 5.8],
+      [Math.sin(angle) * 6.7, 0.55, Math.cos(angle) * 6.7],
       [0, angle, 0],
     );
   }
@@ -127,10 +154,13 @@ export function buildZeroMile(ctx: WorldContext): void {
   root.add(pool);
 
   ctx.colliders.push({ x: 0, z: 0, radius: ISLAND_RADIUS });
-  for (const angle of [0.9, Math.PI - 0.9, Math.PI + 0.9, -0.9])
+  // On the footpath arcs between the four roads.
+  for (let i = 0; i < 4; i++) {
+    const angle = ((i + 0.5) * Math.PI) / 2;
     ctx.lamps.push({
-      x: Math.sin(angle) * 17.6,
-      z: Math.cos(angle) * 17.6,
+      x: Math.sin(angle) * 21.6,
+      z: Math.cos(angle) * 21.6,
       yaw: angle + Math.PI,
     });
+  }
 }

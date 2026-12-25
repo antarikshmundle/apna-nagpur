@@ -27,6 +27,8 @@ interface HudProps {
 }
 
 const ZONE_FADE_MS = 200;
+/** Updates a new zone must last, so riding along a border never flickers. */
+const ZONE_SETTLE = 4;
 const TOAST_MS = 2200;
 const TOAST_COLORS: Record<ToastTone, [background: string, text: string]> = {
   good: ["#1fd488", "#14110f"],
@@ -58,6 +60,7 @@ export function HUD({
   const missionRef = useRef<MissionPanelHandle>(null);
   const zoneRef = useRef<HTMLParagraphElement>(null);
   const zoneName = useRef<string | null>(null);
+  const zoneAge = useRef(0);
   const zoneTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => () => window.clearTimeout(zoneTimer.current), []);
@@ -75,7 +78,10 @@ export function HUD({
         if (fpsRef.current)
           fpsRef.current.textContent = String(Math.round(fps));
         const badge = zoneRef.current;
-        if (badge && zone !== zoneName.current) {
+        zoneAge.current = zone === zoneName.current ? 0 : zoneAge.current + 1;
+        const settled =
+          zoneName.current === null || zoneAge.current >= ZONE_SETTLE;
+        if (badge && zone !== zoneName.current && settled) {
           // Fade out, swap the name, fade back in.
           zoneName.current = zone;
           badge.style.opacity = "0";

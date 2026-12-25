@@ -1,43 +1,58 @@
 import { CatmullRomCurve3, Vector3 } from "three";
-import { ZERO_MILE_S, type RoadPath } from "./RoadPath";
-import { SampledLoop } from "./SampledLoop";
+import type { Point } from "@/types";
+import type { JunctionId } from "./cityPlan";
+import { intersect, type RoadNetwork } from "./RoadNetwork";
+import { SampledPath, type RoadPoint } from "./SampledPath";
 
-/** Radius at which traffic circulates around Zero Mile. */
-const CIRCLE_RADIUS = 12;
-/** Where lanes leave the straight road for the roundabout, in metres. */
-const MERGE_DISTANCE = 23;
 const WAYPOINT_SPACING = 6;
 
 /**
- * Waypoints for one direction of traffic, kept to the left as in India and
- * passing clockwise around the roundabout. `offset` is positive to the
- * driver's left whichever way the route runs.
+ * Closed traffic circuit through a list of junctions, kept to the left as in
+ * India. `offset` is positive to the driver's left whichever way a road runs.
  */
-export class LaneRoute extends SampledLoop {
-  /** @param direction 1 follows the loop (north from Zero Mile), -1 opposes. */
-  constructor(path: RoadPath, direction: 1 | -1) {
+export class LaneRoute extends SampledPath {
+  constructor(network: RoadNetwork, circuit: readonly JunctionId[]) {
+    const legs = circuit.map((from, i) =>
+      laneAlong(network, from, circuit[(i + 1) % circuit.length]),
+    );
     const waypoints: Vector3[] = [];
-    const from = ZERO_MILE_S + MERGE_DISTANCE;
-    const span = path.length - MERGE_DISTANCE * 2;
-    const count = Math.round(span / WAYPOINT_SPACING);
-    for (let i = 0; i <= count; i++) {
-      const t = direction === 1 ? i / count : 1 - i / count;
-      const s = from + span * t;
-      const lane = direction * path.halfWidth(s) * 0.52;
-      const { x, z } = path.at(s, lane);
-      waypoints.push(new Vector3(x, 0, z));
-    }
-    // Northbound riders pass west (+X) of the island, southbound riders east.
-    for (const angle of [2.45, 2, 1.57, 1.14, 0.69]) {
-      const a = direction === 1 ? angle : angle - Math.PI;
-      waypoints.push(
-        new Vector3(Math.sin(a) * CIRCLE_RADIUS, 0, Math.cos(a) * CIRCLE_RADIUS),
-      );
-    }
+    const add = ({ x, z }: Point) => waypoints.push(new Vector3(x, 0, z));
+    legs.forEach((leg, i) => {
+      leg.forEach(add);
+      // Sweep through the junction from this lane into the next one.
+      const from = leg[leg.length - 1];
+      const to = legs[(i + 1) % legs.length][0];
+      const bend = intersect(from, from.heading, to, to.heading);
+      for (const t of [0.25, 0.5, 0.75]) {
+        const a = (1 - t) * (1 - t);
+        const b = 2 * t * (1 - t);
+        add({
+          x: from.x * a + bend.x * b + to.x * t * t,
+          z: from.z * a + bend.z * b + to.z * t * t,
+        });
+      }
+    });
     const curve = new CatmullRomCurve3(waypoints, true, "centripetal");
     curve.arcLengthDivisions = 2400;
     const length = curve.getLength();
     const samples = Math.round(length / 1.5);
-    super(curve.getSpacedPoints(samples).slice(0, samples), length);
+    super(curve.getSpacedPoints(samples).slice(0, samples), length, true);
   }
+}
+
+/** Points down the left lane from one junction to the next. */
+function laneAlong(
+  network: RoadNetwork,
+  from: JunctionId,
+  to: JunctionId,
+): RoadPoint[] {
+  const road = network.between(from, to);
+  const forward = road.from === from;
+  const lane = (forward ? 1 : -1) * road.halfWidth * 0.52;
+  const count = Math.max(1, Math.round(road.length / WAYPOINT_SPACING));
+  return Array.from({ length: count + 1 }, (_, i) => {
+    const t = forward ? i / count : 1 - i / count;
+    const point = road.at(road.length * t, lane);
+    return { ...point, heading: point.heading + (forward ? 0 : Math.PI) };
+  });
 }

@@ -4,6 +4,7 @@ import {
   Scene,
   WebGLRenderer,
 } from "three";
+import { MahaMetro } from "@/entities/MahaMetro";
 import { MissionBeacon } from "@/entities/MissionBeacon";
 import { SantraCarts } from "@/entities/SantraCarts";
 import { Scooter } from "@/entities/Scooter";
@@ -78,6 +79,7 @@ export class GameEngine {
   private readonly traffic: TrafficAI;
   private readonly cows: StrayCows;
   private readonly carts: SantraCarts;
+  private readonly metro = new MahaMetro();
   /** Cows and carts, which traffic steers around. */
   private readonly obstacles: BoxCollider[];
   private readonly resolution = new AdaptiveResolution(() =>
@@ -155,6 +157,7 @@ export class GameEngine {
       this.traffic.object,
       this.cows.object,
       this.carts.object,
+      this.metro.object,
       this.beacon.object,
     );
     this.scooter.spawn(world.spawn.x, world.spawn.z, world.spawn.heading);
@@ -229,6 +232,7 @@ export class GameEngine {
     this.traffic.dispose();
     this.cows.dispose();
     this.carts.dispose();
+    this.metro.dispose();
     this.beacon.dispose();
     this.world.dispose();
     this.lighting.dispose();
@@ -257,10 +261,11 @@ export class GameEngine {
     }
     const { x, z } = scooter.position;
     scooter.surfaceHeight = this.world.surfaceHeight(x, z);
-    this.world.update(dt);
+    this.world.update(dt, this.chase.camera.position);
+    this.metro.update(simDt);
     const alpha = this.accumulator / FIXED_STEP;
     scooter.render(alpha, simDt);
-    this.traffic.render(alpha, FIXED_STEP);
+    this.traffic.render(alpha, FIXED_STEP, this.chase.camera.position);
     if (this.cows.update(simDt, scooter) > 0) mission.addStyle("cow");
     this.carts.update(simDt, scooter);
 

@@ -1,8 +1,8 @@
-import { CanvasTexture, MeshLambertMaterial } from "three";
+import { MeshLambertMaterial, PlaneGeometry } from "three";
 import { createCanvasTexture } from "@/engine/canvasTexture";
 
 interface SignSpec {
-  marathi?: string;
+  marathi: string;
   english: string;
   background: string;
   text: string;
@@ -33,6 +33,14 @@ const SIGNS = {
   zeroMile: road("झिरो माईल", "ZERO MILE"),
   sitabuldi: road("सीताबर्डी मुख्य मार्ग", "SITABULDI MAIN ROAD"),
   futala: road("फुटाळा तलाव", "FUTALA LAKE"),
+  samvidhan: road("संविधान चौक", "SAMVIDHAN SQUARE"),
+  deekshabhoomi: road("दीक्षाभूमी", "DEEKSHABHOOMI"),
+  dharampeth: road("धरमपेठ", "DHARAMPETH WHC ROAD"),
+  civilLines: road("सिव्हिल लाईन्स", "CIVIL LINES"),
+  rbi: {
+    ...road("भारतीय रिझर्व्ह बँक चौक", "RBI CHOWK"),
+    background: "#7a1f1b",
+  },
   metro: {
     ...road("सीताबर्डी मेट्रो", "SITABULDI METRO"),
     background: "#17407f",
@@ -45,13 +53,35 @@ const SIGNS = {
     accent: "#161310",
     kind: "road",
   },
-  pce: {
-    english: "PCE Hingna Road →",
-    background: "#0b5a38",
-    text: "#ffffff",
-    accent: "#ffffff",
+  halkeChal: {
+    marathi: "हल्के चाल बे!",
+    english: "HALKE CHAL BE",
+    background: "#ffc81a",
+    text: "#161310",
+    accent: "#a3180f",
     kind: "road",
   },
+  kaBe: {
+    marathi: "का बे, हॉर्न कमी वाजव",
+    english: "KA BE, KAM HORN BAJA",
+    background: "#ffc81a",
+    text: "#161310",
+    accent: "#a3180f",
+    kind: "road",
+  },
+  gali: {
+    marathi: "गल्ली शॉर्टकट",
+    english: "SIRF SCOOTER, BHAU",
+    background: "#17407f",
+    text: "#ffffff",
+    accent: "#ffd83d",
+    kind: "road",
+  },
+  pce: road("हिंगणा रोड", "PCE HINGNA ROAD →"),
+  cafe: shop("कॅफे धरमपेठ", "CAFE DHARAMPETH", "#3b2417", "#ffe9c7", "#f2b45a"),
+  boutique: shop("रेशीम बुटीक", "RESHIM BOUTIQUE", "#f3e6da", "#7b2146", "#a8743a"),
+  iceCream: shop("मलई कुल्फी", "MALAI KULFI", "#ffd9e3", "#a11d4e", "#2f6f73"),
+  bakery: shop("ताजी बेकरी", "FRESH BAKERY", "#22423c", "#fff1d6", "#f2c14e"),
   tarriPoha: shop("गरमागरम तर्री पोहे", "TARRI POHA", "#b3161b", "#ffe14d", "#ffffff"),
   saoji: shop("सावजी भोजनालय", "SAOJI SPECIAL", "#5e0f16", "#ffffff", "#ffb020"),
   chai: shop("कटिंग चहा", "CHAI TAPRI", "#0f5f59", "#ffffff", "#ffd257"),
@@ -81,18 +111,65 @@ export const SHOP_SIGNS: readonly SignId[] = [
   "paan",
 ];
 
-/** Width divided by height of each board. */
-export const signAspect = (id: SignId): number => (id === "pce" ? 5 : 3);
+/** Boards for the boutique stretch of Dharampeth. */
+export const CAFE_SIGNS: readonly SignId[] = [
+  "cafe",
+  "boutique",
+  "iceCream",
+  "books",
+  "bakery",
+  "jewellers",
+];
+
+/** Width divided by height of every board. */
+export const SIGN_ASPECT = 3;
+
+const IDS = Object.keys(SIGNS) as SignId[];
+const COLUMNS = 4;
+const ROWS = Math.ceil(IDS.length / COLUMNS);
+const CELL = { width: 640, height: 224 };
+/** Keeps neighbouring boards from bleeding in at small mip levels. */
+const GUTTER = 8;
+const BOARD = {
+  width: CELL.width - GUTTER * 2,
+  height: (CELL.width - GUTTER * 2) / SIGN_ASPECT,
+};
 
 /**
- * Paints bilingual boards onto canvases. Each board is drawn once and its
- * material shared by every copy in the city.
+ * Paints every bilingual board once, side by side on a single canvas, so that
+ * all the signs in the city share one material.
  */
 export class SignageGenerator {
-  private readonly materials = new Map<SignId, MeshLambertMaterial>();
+  readonly material: MeshLambertMaterial;
   private readonly fontFamily = SignageGenerator.fontFamily();
 
-  constructor(private readonly anisotropy: number) {}
+  constructor(anisotropy: number) {
+    const map = createCanvasTexture(
+      CELL.width * COLUMNS,
+      CELL.height * ROWS,
+      (ctx) =>
+        IDS.forEach((id, i) => {
+          ctx.save();
+          ctx.translate(
+            (i % COLUMNS) * CELL.width,
+            Math.floor(i / COLUMNS) * CELL.height,
+          );
+          ctx.fillStyle = SIGNS[id].background;
+          ctx.fillRect(0, 0, CELL.width, CELL.height);
+          ctx.translate(GUTTER, (CELL.height - BOARD.height) / 2);
+          this.draw(ctx, SIGNS[id]);
+          ctx.restore();
+        }),
+    );
+    map.anisotropy = anisotropy;
+    this.material = new MeshLambertMaterial({
+      map,
+      // Backlit just enough to read on the shaded side of the street.
+      emissive: 0xffffff,
+      emissiveMap: map,
+      emissiveIntensity: 0.42,
+    });
+  }
 
   /**
    * Canvas text silently falls back if a web font is not loaded yet, and many
@@ -110,28 +187,27 @@ export class SignageGenerator {
     }
   }
 
-  material(id: SignId): MeshLambertMaterial {
-    let material = this.materials.get(id);
-    if (!material) {
-      const map = this.draw(SIGNS[id], signAspect(id));
-      material = new MeshLambertMaterial({
-        map,
-        // Backlit just enough to read on the shaded side of the street.
-        emissive: 0xffffff,
-        emissiveMap: map,
-        emissiveIntensity: 0.42,
-      });
-      this.materials.set(id, material);
-    }
-    return material;
+  /** Flat board showing one sign, facing +Z. */
+  board(id: SignId, width: number): PlaneGeometry {
+    const geometry = new PlaneGeometry(width, width / SIGN_ASPECT);
+    const index = IDS.indexOf(id);
+    const left = (index % COLUMNS) * CELL.width + GUTTER;
+    const top =
+      Math.floor(index / COLUMNS) * CELL.height +
+      (CELL.height - BOARD.height) / 2;
+    const uv = geometry.getAttribute("uv");
+    for (let i = 0; i < uv.count; i++)
+      uv.setXY(
+        i,
+        (left + uv.getX(i) * BOARD.width) / (CELL.width * COLUMNS),
+        1 - (top + (1 - uv.getY(i)) * BOARD.height) / (CELL.height * ROWS),
+      );
+    return geometry;
   }
 
   dispose(): void {
-    for (const material of this.materials.values()) {
-      material.map?.dispose();
-      material.dispose();
-    }
-    this.materials.clear();
+    this.material.map?.dispose();
+    this.material.dispose();
   }
 
   private static fontFamily(): string {
@@ -142,39 +218,24 @@ export class SignageGenerator {
     return loaded ? `${loaded}, ${fallback}` : fallback;
   }
 
-  private draw(spec: SignSpec, aspect: number): CanvasTexture {
-    const width = 768;
-    const height = Math.round(width / aspect);
-    const texture = createCanvasTexture(width, height, (ctx) => {
-      ctx.fillStyle = spec.background;
-      ctx.fillRect(0, 0, width, height);
-      ctx.strokeStyle = spec.accent;
-      if (spec.kind === "road") {
-        ctx.lineWidth = 8;
-        ctx.strokeRect(12, 12, width - 24, height - 24);
-      } else {
-        ctx.lineWidth = 10;
-        ctx.strokeRect(5, 5, width - 10, height - 10);
-      }
-      ctx.textAlign = "center";
-      ctx.textBaseline = "alphabetic";
-      const line = (text: string, y: number, size: number, color: string) => {
-        const fits = width - 80;
-        ctx.font = `800 ${size}px ${this.fontFamily}`;
-        const measured = ctx.measureText(text).width;
-        if (measured > fits)
-          ctx.font = `800 ${Math.floor((size * fits) / measured)}px ${this.fontFamily}`;
-        ctx.fillStyle = color;
-        ctx.fillText(text, width / 2, y);
-      };
-      if (spec.marathi) {
-        line(spec.marathi, height * 0.52, height * 0.42, spec.text);
-        line(spec.english, height * 0.85, height * 0.27, spec.accent);
-      } else {
-        line(spec.english, height * 0.68, height * 0.52, spec.text);
-      }
-    });
-    texture.anisotropy = this.anisotropy;
-    return texture;
+  private draw(ctx: CanvasRenderingContext2D, spec: SignSpec): void {
+    const { width, height } = BOARD;
+    ctx.strokeStyle = spec.accent;
+    const inset = spec.kind === "road" ? 11 : 5;
+    ctx.lineWidth = spec.kind === "road" ? 7 : 9;
+    ctx.strokeRect(inset, inset, width - inset * 2, height - inset * 2);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    const line = (text: string, y: number, size: number, color: string) => {
+      const room = width - 64;
+      ctx.font = `800 ${size}px ${this.fontFamily}`;
+      const measured = ctx.measureText(text).width;
+      if (measured > room)
+        ctx.font = `800 ${Math.floor((size * room) / measured)}px ${this.fontFamily}`;
+      ctx.fillStyle = color;
+      ctx.fillText(text, width / 2, y);
+    };
+    line(spec.marathi, height * 0.52, height * 0.42, spec.text);
+    line(spec.english, height * 0.85, height * 0.27, spec.accent);
   }
 }

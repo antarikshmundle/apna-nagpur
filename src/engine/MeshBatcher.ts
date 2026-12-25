@@ -57,15 +57,41 @@ export class MeshBatcher {
     return merged;
   }
 
-  /** Merges everything added so far into meshes parented to `target`. */
-  build(target: Object3D, castShadow = true): void {
-    for (const [material, geometries] of this.parts) {
-      const mesh = new Mesh(mergeGeometries(geometries), material);
-      mesh.castShadow = castShadow;
-      mesh.receiveShadow = true;
-      target.add(mesh);
-      geometries.forEach((geometry) => geometry.dispose());
-    }
+  /**
+   * Merges everything added so far into meshes parented to `target`: one per
+   * material, or one per material and square tile of `tileSize` metres, so
+   * that parts of a large map can be culled.
+   */
+  build(target: Object3D, castShadow = true, tileSize = Infinity): void {
+    for (const [material, geometries] of this.parts)
+      for (const tile of splitIntoTiles(geometries, tileSize)) {
+        const geometry = mergeGeometries(tile);
+        geometry.computeBoundingSphere();
+        const mesh = new Mesh(geometry, material);
+        mesh.castShadow = castShadow;
+        mesh.receiveShadow = true;
+        mesh.matrixAutoUpdate = false;
+        target.add(mesh);
+        tile.forEach((part) => part.dispose());
+      }
     this.parts.clear();
   }
+}
+
+function splitIntoTiles(
+  geometries: BufferGeometry[],
+  tileSize: number,
+): Iterable<BufferGeometry[]> {
+  if (tileSize === Infinity) return [geometries];
+  const tiles = new Map<string, BufferGeometry[]>();
+  const centre = new Vector3();
+  for (const geometry of geometries) {
+    geometry.computeBoundingBox();
+    geometry.boundingBox?.getCenter(centre);
+    const key = `${Math.floor(centre.x / tileSize)},${Math.floor(centre.z / tileSize)}`;
+    const tile = tiles.get(key);
+    if (tile) tile.push(geometry);
+    else tiles.set(key, [geometry]);
+  }
+  return tiles.values();
 }

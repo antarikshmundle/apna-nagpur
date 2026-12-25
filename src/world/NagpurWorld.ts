@@ -2,18 +2,23 @@ import {
   AdditiveBlending,
   BufferGeometry,
   Group,
+  InstancedMesh,
   IcosahedronGeometry,
+  Matrix4,
   Mesh,
   MeshBasicMaterial,
   MeshLambertMaterial,
+  Object3D,
   PlaneGeometry,
   Points,
   PointsMaterial,
   RepeatWrapping,
   Shape,
   ShapeGeometry,
+  Sphere,
   SphereGeometry,
   Float32BufferAttribute,
+  Vector3,
 } from "three";
 import { createCanvasTexture } from "@/engine/canvasTexture";
 import { disposeObject3D } from "@/engine/dispose";
@@ -26,50 +31,69 @@ import type {
   Speedbreaker,
   ZoneName,
 } from "@/types";
+import { BuildingKit } from "./buildings";
+import { buildCivilLines } from "./civilLines";
 import { castToTallBoxes, findContact } from "./collision";
 import {
+  addCopies,
   addInstances,
   box,
+  isFree,
   post,
   seededRandom,
+  setFrame,
   type WorldContext,
 } from "./context";
-import { addKiosk, addWall, buildFutala, lakeShore } from "./futala";
-import type { LakeWater } from "./LakeWater";
-import { RoadPath } from "./RoadPath";
-import { buildRoads, RING_RADIUS, surfaceHeight } from "./roads";
+import { buildDeekshabhoomi, SKYLINE, STUPA } from "./deekshabhoomi";
+import { buildDharampeth } from "./dharampeth";
+import { addKiosk, addWall, buildFutala, lakeShore, type Lake } from "./futala";
+import { RoadNetwork } from "./RoadNetwork";
+import { buildRoads, surfaceHeight } from "./roads";
 import { SignageGenerator } from "./SignageGenerator";
 import { buildSitabuldi } from "./sitabuldi";
+import { buildViaduct } from "./viaduct";
 import { buildZeroMile } from "./zeroMile";
 
 /** Compound wall around the rideable area. */
-const EDGE = { east: -85, west: 325, south: -178, north: 280 };
+const EDGE = { east: -252, west: 362, south: -264, north: 268 };
 /** Ground continues past the wall until the haze hides it. */
 const HORIZON = 300;
+/** Side of the square map tiles that merged scenery is split into. */
+const TILE = 100;
+/** Beyond this the haze has swallowed everything, even at a screen corner. */
+const VIEW_DISTANCE = 300;
+const MAX_TREES = 330;
 
-/** The playable city: Zero Mile -> Sitabuldi -> Futala Lake and back. */
+/**
+ * The playable city: four districts joined by a network of streets. See
+ * cityPlan.ts for the map.
+ */
 export class NagpurWorld {
   readonly object = new Group();
   readonly colliders: Collider[] = [];
   readonly speedbreakers: Speedbreaker[] = [];
-  /** Left lane south of the roundabout, facing the Zero Mile. */
-  readonly spawn = { x: 2.6, z: -28, heading: 0 };
+  /** Left lane of the royal road, facing the Zero Mile. */
+  readonly spawn = { x: 4.4, z: -46, heading: 0 };
 
-  /** Delivery stops, both in the left lane of the loop. */
+  /** Delivery stops, both in a left-hand lane. */
   readonly pickup: Point;
   readonly dropoff: Point;
 
-  readonly path = new RoadPath();
+  readonly network = new RoadNetwork();
   readonly signs: SignageGenerator;
-  private readonly water: LakeWater;
+  private readonly lake: Lake;
   private readonly tallBoxes: BoxCollider[];
+  /** Scenery that can be skipped once it is lost in the haze. */
+  private readonly distant: { object: Object3D; sphere: Sphere }[] = [];
 
   constructor(maxAnisotropy: number) {
     const anisotropy = Math.min(maxAnisotropy, 8);
     this.signs = new SignageGenerator(anisotropy);
     const ctx: WorldContext = {
       root: this.object,
-      path: this.path,
+      network: this.network,
+      city: new MeshBatcher(),
+      flat: new MeshBatcher(),
       signs: this.signs,
       solid: new MeshLambertMaterial({ vertexColors: true }),
       colliders: this.colliders,
@@ -79,43 +103,53 @@ export class NagpurWorld {
       random: seededRandom(440001), // Nagpur's PIN code.
     };
 
-    this.addGround(ctx);
+    this.addGround();
     buildRoads(ctx, anisotropy);
     buildZeroMile(ctx);
-    buildSitabuldi(ctx);
-    this.water = buildFutala(ctx, EDGE.west);
+    // Landmarks and fixed props come first; rows of houses fill what is left.
+    buildViaduct(ctx);
+    buildDeekshabhoomi(ctx);
     this.pickup = this.addPickupTapri(ctx);
-    const dropS = this.path.marks.lakeEnd - 42;
-    this.dropoff = this.path.at(dropS, 2.4);
+    const kit = new BuildingKit(ctx);
+    this.lake = buildFutala(ctx, kit, EDGE.west);
+    buildSitabuldi(ctx, kit);
+    buildDharampeth(ctx, kit);
+    buildCivilLines(ctx, kit);
+    const lakeRoad = this.network.road("lakeNorth");
+    this.dropoff = lakeRoad.at(lakeRoad.nearest(326, 140).s, 4);
     this.addCompoundWall(ctx);
     this.scatterTrees(ctx);
     this.addTrees(ctx);
     this.addLamps(ctx);
-    // Round metro pillars are close enough to square for sight lines.
-    this.tallBoxes = this.colliders
-      .filter((c) => c.tall)
-      .map((c) =>
-        "radius" in c
-          ? { x: c.x, z: c.z, halfX: c.radius, halfZ: c.radius, yaw: 0 }
-          : c,
-      );
+    ctx.city.build(this.object, true, TILE);
+    ctx.flat.build(this.object, false, TILE);
+    this.tallBoxes = this.colliders.filter((c) => c.tall).flatMap(toBoxes);
+    this.collectDistant();
+    // Nothing in here moves by itself, so skip the per-frame matrix pass.
+    this.object.updateMatrixWorld(true);
+    this.object.matrixWorldAutoUpdate = false;
   }
 
-  update(dt: number): void {
-    this.water.update(dt);
+  /** @param camera Decides which districts are near enough to draw. */
+  update(dt: number, camera: Vector3): void {
+    this.lake.update(dt);
+    for (const { object, sphere } of this.distant)
+      object.visible =
+        sphere.center.distanceTo(camera) - sphere.radius < VIEW_DISTANCE;
   }
 
   surfaceHeight(x: number, z: number): number {
-    return surfaceHeight(this.path, this.speedbreakers, x, z);
+    return surfaceHeight(this.network, this.speedbreakers, x, z);
   }
 
   zoneAt(x: number, z: number): ZoneName {
-    if (Math.hypot(x, z) < 38) return "ZERO MILE";
-    const { lakeStart, lakeEnd } = this.path.marks;
-    const s = this.path.unwrap(this.path.nearest(x, z).s);
-    if (s < lakeStart - 30) return "SITABULDI MARKET";
-    if (s < lakeEnd + 30) return "FUTALA LAKE";
-    return "ZERO MILE";
+    if (x > 252) return "FUTALA LAKE";
+    if (z > 40) {
+      const isLink = x > 130 && z < 212;
+      if (isLink) return "DEEKSHABHOOMI";
+      return x > -70 ? "SITABULDI MARKET" : "ZERO MILE";
+    }
+    return x > 44 ? "DEEKSHABHOOMI" : "ZERO MILE";
   }
 
   /** Whether a circle on the ground touches no static obstacle. */
@@ -145,42 +179,61 @@ export class NagpurWorld {
   }
 
   mapData(): MapData {
-    const { path } = this;
-    const { marketStart, marketEnd, lakeStart, lakeEnd } = path.marks;
-    const outline: Point[] = [];
-    for (let s = 0; s < path.length; s += 6) outline.push(path.at(s));
-    // Initials sit inside the loop, clear of the line.
+    const { roads, junctions } = this.network;
     return {
-      outline,
+      roads: roads.map((road) => {
+        const { x: ax, z: az } = this.network.junction(road.from);
+        const { x: bx, z: bz } = this.network.junction(road.to);
+        const steps = Math.ceil(road.length / 8);
+        const middle = Array.from({ length: steps + 1 }, (_, i) =>
+          road.at((road.length * i) / steps),
+        );
+        return {
+          points: [{ x: ax, z: az }, ...middle, { x: bx, z: bz }],
+          width: road.halfWidth * 2,
+        };
+      }),
+      junctions: junctions.map(({ x, z }) => ({ x, z })),
+      shore: lakeShore(this.network),
+      landmark: STUPA,
+      // Initials sit inside the city blocks, clear of the lines.
       labels: [
-        { text: "ZM", ...path.at(90, 50) },
-        { text: "SB", ...path.at((marketStart + marketEnd) / 2, 50) },
-        { text: "FL", ...path.at((lakeStart + lakeEnd) / 2, 50) },
+        { text: "ZM", x: -52, z: -52 },
+        { text: "SB", x: -58, z: 178 },
+        { text: "FL", x: 240, z: 112 },
+        { text: "DB", x: 78, z: -112 },
       ],
     };
   }
 
   /** Tarri poha stall between Zero Mile and the market; returns its zone. */
   private addPickupTapri(ctx: WorldContext): Point {
-    const { path } = this;
-    const s = path.marks.marketStart - 4;
-    const stall = path.at(s, path.outerEdge(s, 1) + 1.1);
-    const yaw = stall.heading - Math.PI / 2;
-    const batch = new MeshBatcher();
-    batch.add(
-      ctx.solid,
-      box(2.4, 0.15, 3.8, 0xb09a83),
-      [stall.x, 0.075, stall.z],
-      [0, stall.heading, 0],
-    );
-    addKiosk(ctx, batch, stall, yaw, "tarriPoha", 0xe4572e);
-    batch.build(this.object);
-    return path.at(s, 2.6);
+    const road = this.network.road("marketSouth");
+    const s = 17;
+    const stall = road.at(s, road.outerEdge(s, 1) + 1.1);
+    setFrame(ctx.city, stall.x, stall.z, stall.heading);
+    ctx.city.add(ctx.solid, box(2.4, 0.15, 3.8, 0xb09a83), [0, 0.075, 0]);
+    addKiosk(ctx, stall, stall.heading - Math.PI / 2, "tarriPoha", 0xe4572e);
+    return road.at(s, 2.6);
+  }
+
+  /** Notes which meshes are ordinary scenery, and where they are. */
+  private collectDistant(): void {
+    for (const object of this.object.children) {
+      if (!(object instanceof Mesh) || object.name === SKYLINE) continue;
+      const sphere =
+        object instanceof InstancedMesh
+          ? object.boundingSphere
+          : object.geometry.boundingSphere;
+      // Large pieces such as the ground are always in view somewhere.
+      if (sphere && sphere.radius < 160 && object.matrix.equals(IDENTITY))
+        this.distant.push({ object, sphere });
+    }
   }
 
   /** Dusty earth with the lake cut out of its western side. */
-  private addGround(ctx: WorldContext): void {
-    const shore = lakeShore(ctx);
+  private addGround(): void {
+    const shore = lakeShore(this.network);
     const west = EDGE.west + HORIZON;
     const east = EDGE.east - HORIZON;
     const outline = new Shape();
@@ -226,9 +279,9 @@ export class NagpurWorld {
 
   private addCompoundWall(ctx: WorldContext): void {
     const { east, west, south, north } = EDGE;
-    const shore = lakeShore(ctx);
+    const shore = lakeShore(this.network);
     const style = { top: 2.3, thickness: 0.5, color: 0xe3cfa9 };
-    const batch = new MeshBatcher();
+    const batch = ctx.city;
     const corner = (x: number, z: number) => ({ x, z });
     addWall(ctx, batch, corner(east, south), corner(west, south), style);
     addWall(ctx, batch, corner(east, north), corner(west, north), style);
@@ -236,44 +289,37 @@ export class NagpurWorld {
     // The western side opens onto the lake, which has its own parapet.
     addWall(ctx, batch, corner(west, south), corner(west, shore[shore.length - 1].z), style);
     addWall(ctx, batch, corner(west, shore[0].z), corner(west, north), style);
-    batch.build(this.object);
   }
 
   /** Fills open ground with trees, clear of roads and buildings. */
   private scatterTrees(ctx: WorldContext): void {
-    const { random, path, trees } = ctx;
-    for (let i = 0; i < 260 && trees.length < 105; i++) {
-      const x = EDGE.east + 6 + random() * (210 - EDGE.east);
-      const z = EDGE.south + 6 + random() * (EDGE.north - EDGE.south - 12);
-      const { s, offset } = path.nearest(x, z);
-      const side = offset > 0 ? 1 : -1;
-      if (Math.abs(offset) < Math.abs(path.outerEdge(s, side)) + 2.5) continue;
-      if (Math.hypot(x, z) < RING_RADIUS + 5) continue;
-      // Right of the road along the lake is water.
-      const t = path.unwrap(s);
-      if (side < 0 && t > path.marks.lakeStart - 8 && t < path.marks.lakeEnd + 8)
-        continue;
-      const blocked = this.colliders.some((c) => {
-        const reach = "radius" in c ? c.radius : Math.min(Math.hypot(c.halfX, c.halfZ), 9);
-        return Math.hypot(c.x - x, c.z - z) < reach + 2.5;
-      });
-      if (!blocked) trees.push({ x, z });
+    const { random, network, trees } = ctx;
+    const { east, west, south, north } = EDGE;
+    for (let i = 0; i < 900 && trees.length < MAX_TREES; i++) {
+      const x = east + 6 + random() * (west - east - 12);
+      const z = south + 6 + random() * (north - south - 12);
+      // Beyond the promenade is water, and the stupa keeps its open lawn.
+      if (x > 300 && z < 190 && z > -145) continue;
+      if (x > 108 && x < 232 && z > -182 && z < -74) continue;
+      if (!network.isOpenGround(x, z, 3) || !isFree(ctx, x, z, 2.5)) continue;
+      trees.push({ x, z });
     }
   }
 
-  private addTrees({ trees, random, solid, colliders }: WorldContext): void {
+  private addTrees(ctx: WorldContext): void {
+    const { trees, random, colliders } = ctx;
     const crowns = [0x5f7a33, 0x6f8638, 0x4d6b30, 0x86903d];
-    const placed = trees.map(({ x, z }) => ({
+    const placed = trees.map(({ x, z, scale }) => ({
       x,
       z,
       yaw: random() * Math.PI * 2,
-      scale: 0.8 + random() * 0.55,
+      scale: typeof scale === "number" ? scale : 0.8 + random() * 0.55,
       color: crowns[Math.floor(random() * crowns.length)],
     }));
     const trunk = post(0.17, 2.6, 0x6b4a31, 6).translate(0, 1.3, 0);
     // Without the colour, which would tint the bark as well.
     const trunks = placed.map(({ x, z, yaw, scale }) => ({ x, z, yaw, scale }));
-    addInstances(this.object, trunk, solid, trunks);
+    addCopies(ctx, trunk, trunks);
 
     const foliage = new MeshLambertMaterial({ flatShading: true });
     const crown = new MeshBatcher()
@@ -287,16 +333,8 @@ export class NagpurWorld {
   }
 
   private addLamps(ctx: WorldContext): void {
-    const { path, lamps, solid, colliders } = ctx;
-    const { southStart, southEnd, lakeEnd } = path.marks;
-    for (let s = southStart; s < southEnd; s += 28) {
-      const { x, z, heading } = path.at(s, path.halfWidth(s) + 0.5);
-      lamps.push({ x, z, yaw: heading - Math.PI / 2 });
-    }
-    for (const s of [lakeEnd + 26, southEnd + 46, southEnd + 72]) {
-      const { x, z, heading } = path.at(s, path.halfWidth(s) + 0.5);
-      lamps.push({ x, z, yaw: heading - Math.PI / 2 });
-    }
+    const { solid, colliders } = ctx;
+    const lamps = ctx.lamps.filter(({ x, z }) => isFree(ctx, x, z, 0.4));
     for (const { x, z } of lamps) colliders.push({ x, z, radius: 0.13 });
 
     // Local +Z points over the road.
@@ -307,7 +345,7 @@ export class NagpurWorld {
       .add(solid, post(0.16, 0.5, 0x33403d), [0, 0.25, 0])
       .add(solid, box(0.07, 0.07, 1.1, 0x33403d), [0, 5.18, 0.52])
       .merge();
-    addInstances(this.object, pole, solid, lamps);
+    addCopies(ctx, pole, lamps);
     addInstances(
       this.object,
       new SphereGeometry(0.19, 10, 8).translate(0, headY, headZ),
@@ -348,4 +386,15 @@ export class NagpurWorld {
       { castShadow: false, receiveShadow: false },
     );
   }
+}
+
+const IDENTITY = new Matrix4();
+
+/** Sight lines only need rough shapes: a circle becomes a star of squares. */
+function toBoxes(collider: Collider): BoxCollider[] {
+  if (!("radius" in collider)) return [collider];
+  const { x, z, radius } = collider;
+  if (radius < 3) return [{ x, z, halfX: radius, halfZ: radius, yaw: 0 }];
+  const half = radius * Math.SQRT1_2;
+  return [0, Math.PI / 4].map((yaw) => ({ x, z, halfX: half, halfZ: half, yaw }));
 }

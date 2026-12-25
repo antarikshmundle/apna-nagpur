@@ -8,7 +8,6 @@ import {
   Material,
   Matrix4,
   MeshLambertMaterial,
-  PlaneGeometry,
   Quaternion,
   TorusGeometry,
   Vector3,
@@ -18,10 +17,11 @@ import { disposeObject3D } from "@/engine/dispose";
 import { MeshBatcher } from "@/engine/MeshBatcher";
 import { approach, clamp } from "@/engine/math";
 import type { BoxCollider } from "@/types";
+import type { RoadId } from "@/world/cityPlan";
 import { findContact } from "@/world/collision";
 import { box, tint } from "@/world/context";
 import type { NagpurWorld } from "@/world/NagpurWorld";
-import { signAspect } from "@/world/SignageGenerator";
+import { SIGN_ASPECT, type SignageGenerator } from "@/world/SignageGenerator";
 import type { Scooter } from "./Scooter";
 
 const ORANGE_RADIUS = 0.12;
@@ -93,8 +93,8 @@ export class SantraCarts {
     const count = this.carts.length;
     this.bodies = this.instances(createCartGeometry(solid), solid, count);
     this.signs = this.instances(
-      createSignGeometry(),
-      world.signs.material("santra"),
+      createSignGeometry(world.signs),
+      world.signs.material,
       count,
     );
     this.fruit = this.instances(
@@ -167,17 +167,17 @@ export class SantraCarts {
   }
 
   private placeCarts(): void {
-    const { path } = this.world;
-    const { marketStart, marketEnd } = path.marks;
-    const spots: readonly (readonly [s: number, side: 1 | -1])[] = [
-      [66, -1], // Across the road from the spawn point.
-      [110, 1], // Just past the roundabout, on the way into the market.
-      [marketStart + 68, 1],
-      [marketEnd - 14, -1],
+    const { network } = this.world;
+    const spots: readonly (readonly [RoadId, s: number, side: 1 | -1])[] = [
+      ["civilSouth", 145, -1], // Across the road from the spawn point.
+      ["marketSouth", 66, 1],
+      ["marketNorth", 40, -1],
+      ["whcEast", 84, 1],
     ];
-    for (const [wanted, side] of spots)
+    for (const [id, wanted, side] of spots)
       for (let s = wanted; s < wanted + 20; s += 1) {
-        const { x, z, heading } = path.at(s, side * (path.halfWidth(s) - 0.35));
+        const road = network.road(id);
+        const { x, z, heading } = road.at(s, side * (road.halfWidth - 0.35));
         if (!this.world.isClear(x, z, 1.25)) continue;
         const collider = { x, z, yaw: heading, halfX: 0.58, halfZ: 0.98 };
         this.obstacles.push(collider);
@@ -376,10 +376,8 @@ function createPile(): readonly Vector3[] {
 }
 
 /** Two faces, so riders read the board from either direction. */
-function createSignGeometry(): BufferGeometry {
-  const height = SIGN_WIDTH / signAspect("santra");
-  const face = () =>
-    new PlaneGeometry(SIGN_WIDTH, height).translate(0, 0, 0.05);
+function createSignGeometry(signs: SignageGenerator): BufferGeometry {
+  const face = () => signs.board("santra", SIGN_WIDTH).translate(0, 0, 0.05);
   const merged = mergeGeometries([face(), face().rotateY(Math.PI)]);
   return merged.translate(0, SIGN_HEIGHT, 0);
 }
@@ -409,7 +407,7 @@ function createCartGeometry(material: Material): BufferGeometry {
   }
   batch.add(
     material,
-    box(SIGN_WIDTH + 0.08, SIGN_WIDTH / signAspect("santra") + 0.08, 0.08, darkWood),
+    box(SIGN_WIDTH + 0.08, SIGN_WIDTH / SIGN_ASPECT + 0.08, 0.08, darkWood),
     [0, SIGN_HEIGHT, 0],
   );
   return batch.merge();

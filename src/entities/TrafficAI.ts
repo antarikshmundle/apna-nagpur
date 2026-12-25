@@ -18,6 +18,7 @@ import { approach, clamp } from "@/engine/math";
 import type { BoxCollider } from "@/types";
 import { findContact } from "@/world/collision";
 import { seededRandom } from "@/world/context";
+import { CIRCUITS } from "@/world/cityPlan";
 import { LaneRoute } from "@/world/LaneRoute";
 import type { NagpurWorld } from "@/world/NagpurWorld";
 import type { Scooter } from "./Scooter";
@@ -28,14 +29,17 @@ import {
   type VehicleGeometry,
 } from "./trafficModels";
 
-const PER_DIRECTION = { autos: 6, bikes: 5 };
+/** One vehicle for this many metres of lane, on average. */
+const SPACING = 135;
+/** Vehicles further from the camera are lost in the haze. */
+const VIEW_DISTANCE = 270;
 const HORN_RANGE = 14;
 const GIVE_WAY_SECONDS = 2.8;
 /** Metres a vehicle pulls to its left for a horn. */
 const GIVE_WAY_SHIFT = 1.05;
 /** How far a vehicle may leave its lane centre: kerb side, oncoming side. */
 const MAX_LEFT = 1.5;
-const MAX_RIGHT = 1.9;
+const MAX_RIGHT = 2.2;
 const LOOK_AHEAD = 18;
 
 const AUTO_PAINT = [0x1b1c1e, 0x1f7a3d]; // Petrol black, CNG green.
@@ -46,9 +50,7 @@ type Kind = "auto" | "bike";
 interface Vehicle {
   kind: Kind;
   model: VehicleGeometry;
-  /** Slot in its kind's instanced meshes, and first slot of its wheels. */
-  index: number;
-  wheelIndex: number;
+  paint: number;
   route: number;
   /** Metres along the route. */
   d: number;
@@ -95,7 +97,8 @@ interface Fleet {
 }
 
 /**
- * Autos and commuter bikes riding the loop in both directions. All vehicles
+ * Autos and commuter bikes riding circuits around the city blocks. No two
+ * circuits share a lane, so each only minds its own traffic. All vehicles
  * share seven instanced meshes; the driving runs in the fixed physics step.
  */
 export class TrafficAI {
@@ -106,7 +109,7 @@ export class TrafficAI {
   private readonly fleets: Record<Kind, Fleet>;
   private readonly wheels: InstancedMesh;
   /** Static and player hazards per route, refreshed once per frame. */
-  private readonly hazards: Hazard[][] = [[], []];
+  private readonly hazards: Hazard[][];
   private readonly report: TrafficReport = { impact: 0, passes: 0 };
   private time = 0;
 
@@ -120,7 +123,8 @@ export class TrafficAI {
   private readonly color = new Color();
 
   constructor(private readonly world: NagpurWorld) {
-    this.routes = [new LaneRoute(world.path, 1), new LaneRoute(world.path, -1)];
+    this.routes = CIRCUITS.map((circuit) => new LaneRoute(world.network, circuit));
+    this.hazards = this.routes.map(() => []);
     const solid = new MeshLambertMaterial({ vertexColors: true });
     const lamp = new MeshBasicMaterial({ vertexColors: true });
     const models = {
@@ -143,14 +147,6 @@ export class TrafficAI {
     );
     this.wheels = this.instances(createWheelGeometry(solid), solid, wheelCount);
 
-    for (const { kind, index } of this.vehicles) {
-      const palette = kind === "auto" ? AUTO_PAINT : BIKE_PAINT;
-      this.fleets[kind].paint.setColorAt(
-        index,
-        this.color.set(palette[index % palette.length]),
-      );
-    }
-    this.render(1, 0);
   }
 
   /** Once per frame: locate the player and obstacles relative to each lane. */
@@ -225,10 +221,19 @@ export class TrafficAI {
     }
   }
 
-  /** @param alpha Progress from the previous physics step to the latest. */
-  render(alpha: number, stepSize: number): void {
+  /**
+   * Draws the vehicles near the camera.
+   * @param alpha Progress from the previous physics step to the latest.
+   */
+  render(alpha: number, stepSize: number, camera: Readonly<Vector3>): void {
     const { matrix, wheelMatrix, position, rotation, euler, color } = this;
+    const drawn: Record<Kind, number> = { auto: 0, bike: 0 };
+    let wheel = 0;
     for (const v of this.vehicles) {
+      const { collider } = v;
+      if (Math.hypot(collider.x - camera.x, collider.z - camera.z) > VIEW_DISTANCE)
+        continue;
+      const slot = drawn[v.kind]++;
       const lag = v.speed * (1 - alpha) * stepSize;
       const pose = this.routes[v.route].at(v.d - lag, v.lateral);
       const targetHeight = this.world.surfaceHeight(pose.x, pose.z);
@@ -246,27 +251,32 @@ export class TrafficAI {
         this.unit,
       );
       const { base, paint, lights } = this.fleets[v.kind];
-      base.setMatrixAt(v.index, matrix);
-      paint.setMatrixAt(v.index, matrix);
-      lights.setMatrixAt(v.index, matrix);
+      base.setMatrixAt(slot, matrix);
+      paint.setMatrixAt(slot, matrix);
+      paint.setColorAt(slot, color.set(v.paint));
+      lights.setMatrixAt(slot, matrix);
       const flash = v.giveWay > GIVE_WAY_SECONDS - 1.2;
       const lit = flash && Math.sin(this.time * 28) > 0 ? 3 : 0.9;
-      lights.setColorAt(v.index, color.setScalar(lit));
+      lights.setColorAt(slot, color.setScalar(lit));
 
-      v.model.wheels.forEach(({ x, z, radius }, i) => {
+      v.model.wheels.forEach(({ x, z, radius }) => {
         wheelMatrix.compose(
           position.set(x, radius, z),
           rotation.setFromEuler(euler.set(v.spin / radius, 0, 0)),
           this.wheelScale.set(radius * 0.62, radius, radius),
         );
-        this.wheels.setMatrixAt(v.wheelIndex + i, wheelMatrix.premultiply(matrix));
+        this.wheels.setMatrixAt(wheel++, wheelMatrix.premultiply(matrix));
       });
     }
-    for (const { base, paint, lights } of Object.values(this.fleets)) {
-      for (const mesh of [base, paint, lights])
+    for (const kind of ["auto", "bike"] as const) {
+      const { base, paint, lights } = this.fleets[kind];
+      for (const mesh of [base, paint, lights]) {
+        mesh.count = drawn[kind];
         mesh.instanceMatrix.needsUpdate = true;
-      if (lights.instanceColor) lights.instanceColor.needsUpdate = true;
+        if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      }
     }
+    this.wheels.count = wheel;
     this.wheels.instanceMatrix.needsUpdate = true;
   }
 
@@ -277,24 +287,23 @@ export class TrafficAI {
 
   private populate(models: Record<Kind, VehicleGeometry>): void {
     const random = seededRandom(31); // As in MH 31.
-    const slots = { auto: 0, bike: 0 };
-    let wheelIndex = 0;
-    const perRoute = PER_DIRECTION.autos + PER_DIRECTION.bikes;
+    const spawned = { auto: 0, bike: 0 };
     this.routes.forEach((route, routeIndex) => {
       // The first slot starts well ahead of the waiting player.
       const { x, z } = this.world.spawn;
       const origin = route.nearest(x, z).s + 40;
-      const spacing = (route.length - 70) / perRoute;
-      for (let i = 0; i < perRoute; i++) {
+      const count = Math.round(route.length / SPACING);
+      const spacing = (route.length - 70) / count;
+      for (let i = 0; i < count; i++) {
         const kind: Kind = i % 2 === 0 ? "auto" : "bike";
         const model = models[kind];
+        const palette = kind === "auto" ? AUTO_PAINT : BIKE_PAINT;
         const cruise =
           kind === "auto" ? 6.8 + random() * 1.8 : 8.6 + random() * 2.4;
         this.vehicles.push({
           kind,
           model,
-          index: slots[kind]++,
-          wheelIndex,
+          paint: palette[spawned[kind]++ % palette.length],
           route: routeIndex,
           d: origin + i * spacing + random() * 18,
           lateral: 0,
@@ -316,7 +325,6 @@ export class TrafficAI {
             halfZ: model.halfLength,
           },
         });
-        wheelIndex += model.wheels.length;
       }
     });
   }
@@ -346,7 +354,11 @@ export class TrafficAI {
       v.giveWay > 0
         ? GIVE_WAY_SHIFT
         : Math.sin(this.time * 0.4 + v.phase) * 0.18;
-    let limit = v.stunned > 0 ? 0 : v.cruise;
+    // Ease off for the turn at a junction.
+    const bend = Math.abs(
+      angleBetween(route.at(v.d).heading, route.at(v.d + 7).heading),
+    );
+    let limit = v.stunned > 0 ? 0 : v.cruise * (1 - 0.45 * Math.min(bend, 1));
 
     const consider = (hazard: Hazard, mayOvertake: boolean) => {
       const half = route.length / 2;
@@ -430,6 +442,11 @@ export class TrafficAI {
     v.lateral = clamp(v.lateral + away * 0.2, -MAX_RIGHT, MAX_LEFT);
     return impact;
   }
+}
+
+/** Smallest signed turn from one heading to another. */
+function angleBetween(a: number, b: number): number {
+  return Math.atan2(Math.sin(b - a), Math.cos(b - a));
 }
 
 /** How far the scooter is ahead of a vehicle, along the vehicle's heading. */

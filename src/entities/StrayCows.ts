@@ -15,6 +15,7 @@ import { disposeObject3D } from "@/engine/dispose";
 import { MeshBatcher } from "@/engine/MeshBatcher";
 import { approach, lerp } from "@/engine/math";
 import type { BoxCollider } from "@/types";
+import type { RoadId } from "@/world/cityPlan";
 import { collideScooter } from "@/world/collision";
 import { box, tint } from "@/world/context";
 import type { NagpurWorld } from "@/world/NagpurWorld";
@@ -154,24 +155,26 @@ export class StrayCows {
   }
 
   private placeHerd(): void {
-    const { path } = this.world;
-    const { marketStart, metroStart, lakeStart } = path.marks;
-    const spots: readonly (readonly [s: number, side: 1 | -1, lying: boolean])[] = [
-      [marketStart + 50, 1, true],
-      [marketStart + 104, -1, false],
-      [metroStart + 58, 1, true],
-      [lakeStart + 38, 1, false],
-      [lakeStart + 128, -1, true],
-      [lakeStart + 134, -1, false],
-      [lakeStart + 212, 1, true],
+    const { network } = this.world;
+    const spots: readonly (readonly [RoadId, s: number, side: 1 | -1, lying: boolean])[] = [
+      ["marketSouth", 72, 1, true],
+      ["marketNorth", 48, -1, false],
+      ["metroWest", 40, 1, true],
+      ["lakeNorth", 180, 1, false],
+      ["lakeSouth", 84, -1, true],
+      ["lakeSouth", 90, -1, false],
+      ["whcWest", 74, 1, true],
+      ["civilSouth", 70, 1, false],
+      ["ringNorth", 200, -1, true],
     ];
-    for (const [wanted, side, lying] of spots) {
+    for (const [id, wanted, side, lying] of spots) {
+      const road = network.road(id);
       // Slide along the road until poles and stalls leave room to step aside.
       for (let s = wanted; s < wanted + 24; s += 1) {
-        const kerb = path.halfWidth(s);
-        const home = path.at(s, side * (kerb - 1.2));
-        const aside = path.at(s, side * (kerb + 1.25));
-        const middle = path.at(s, side * kerb);
+        const kerb = road.halfWidth;
+        const home = road.at(s, side * (kerb - 1.2));
+        const aside = road.at(s, side * (kerb + 1.25));
+        const middle = road.at(s, side * kerb);
         const free = [home, middle, aside].every(
           ({ x, z }) =>
             this.world.isClear(x, z, 1) &&

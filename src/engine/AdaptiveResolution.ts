@@ -2,7 +2,7 @@ const SCALES = [1, 0.85, 0.72, 0.6];
 const TARGET_FPS = 55;
 const WINDOW_SECONDS = 1.2;
 /** Shader compiles and texture uploads make the first moments unfair. */
-const WARMUP_SECONDS = 2.5;
+const WARMUP_SECONDS = 4;
 /** A longer frame is a hiccup (loading, tab switch), not a slow GPU. */
 const HICCUP_SECONDS = 0.2;
 

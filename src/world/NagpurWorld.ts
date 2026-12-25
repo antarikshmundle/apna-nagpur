@@ -36,6 +36,7 @@ import { BuildingKit } from "./buildings";
 import { buildCivilLines } from "./civilLines";
 import { METRO_Z } from "./cityPlan";
 import { castToTallBoxes, findContact } from "./collision";
+import { buildColony } from "./colony";
 import {
   addCopies,
   addInstances,
@@ -44,6 +45,7 @@ import {
   post,
   seededRandom,
   setFrame,
+  type Placement,
   type WorldContext,
 } from "./context";
 import { buildDeekshabhoomi, SKYLINE, STUPA } from "./deekshabhoomi";
@@ -131,8 +133,9 @@ export class NagpurWorld {
     this.dropoff = lakeRoad.at(lakeRoad.nearest(326, 140).s, 4);
     this.addCompoundWall(ctx);
     this.scatterTrees(ctx);
+    const wallLights = buildColony(ctx);
     this.addTrees(ctx);
-    this.addLamps(ctx);
+    this.addLamps(ctx, wallLights);
     ctx.city.build(this.object, true, TILE);
     ctx.flat.build(this.object, false, TILE);
     // Every sign has a backing board, which already throws its shadow.
@@ -387,10 +390,12 @@ export class NagpurWorld {
       colliders.push({ x, z, radius: 0.25 * scale });
   }
 
-  private addLamps(ctx: WorldContext): void {
+  /** @param wallLights Built into compound walls, so already solid. */
+  private addLamps(ctx: WorldContext, wallLights: readonly Placement[]): void {
     const { solid, colliders } = ctx;
-    const lamps = ctx.lamps.filter(({ x, z }) => isFree(ctx, x, z, 0.4));
-    for (const { x, z } of lamps) colliders.push({ x, z, radius: 0.13 });
+    const posts = ctx.lamps.filter(({ x, z }) => isFree(ctx, x, z, 0.4));
+    for (const { x, z } of posts) colliders.push({ x, z, radius: 0.13 });
+    const lamps = [...posts, ...wallLights];
 
     // Local +Z points over the road.
     const headZ = 1.05;

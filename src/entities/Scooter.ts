@@ -93,6 +93,10 @@ export class Scooter {
     return this.lean / TUNING.maxLean;
   }
 
+  set carryingPoha(loaded: boolean) {
+    this.model.cargo.visible = loaded;
+  }
+
   /** Places the scooter at rest. */
   spawn(x: number, z: number, heading: number): void {
     this.position.set(x, 0, z);

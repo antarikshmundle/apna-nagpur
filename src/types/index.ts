@@ -22,6 +22,48 @@ export interface HudStats {
   fps: number;
   drifting: boolean;
   zone: ZoneName;
+  /** Player pose on the map. */
+  x: number;
+  z: number;
+  heading: number;
+  target: MissionTarget | null;
+  /** Present only while a delivery is running. */
+  mission: MissionStatus | null;
+}
+
+export interface Point {
+  x: number;
+  z: number;
+}
+
+export interface MissionTarget extends Point {
+  kind: "pickup" | "dropoff";
+}
+
+export interface MissionStatus {
+  timeLeft: number;
+  /** Percent of the poha still on the plate. */
+  poha: number;
+  score: number;
+  combo: number;
+}
+
+export interface MissionResult {
+  /** Null when the poha was delivered. */
+  failure: "time" | "spilled" | null;
+  seconds: number;
+  poha: number;
+  score: number;
+  best: number;
+  isBest: boolean;
+}
+
+export type ToastTone = "good" | "bad" | "info";
+
+/** Static data the minimap draws once. */
+export interface MapData {
+  outline: readonly Point[];
+  labels: readonly (Point & { text: string })[];
 }
 
 /** Vertical-cylinder obstacle on the XZ plane. */
@@ -29,6 +71,8 @@ export interface CircleCollider {
   x: number;
   z: number;
   radius: number;
+  /** Tall enough to hide the scooter, so cameras must stay clear. */
+  tall?: boolean;
 }
 
 /** Oriented box obstacle on the XZ plane. */

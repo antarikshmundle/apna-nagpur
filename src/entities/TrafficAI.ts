@@ -62,6 +62,8 @@ interface Vehicle {
   giveWay: number;
   /** Decaying 1..0 rocking after a horn or a hit. */
   wobble: number;
+  /** Seconds left to pass after a horn for it to count as clean. */
+  passWindow: number;
   /** Seconds left standing still after a collision. */
   stunned: number;
   height: number;
@@ -76,6 +78,14 @@ interface Hazard {
   speed: number;
   halfWidth: number;
   halfLength: number;
+}
+
+/** What happened to the player in one step. */
+export interface TrafficReport {
+  /** Hardest closing speed, 0 without a hit. */
+  impact: number;
+  /** Vehicles overtaken cleanly after a horn. */
+  passes: number;
 }
 
 interface Fleet {
@@ -97,6 +107,7 @@ export class TrafficAI {
   private readonly wheels: InstancedMesh;
   /** Static and player hazards per route, refreshed once per frame. */
   private readonly hazards: Hazard[][] = [[], []];
+  private readonly report: TrafficReport = { impact: 0, passes: 0 };
   private time = 0;
 
   private readonly matrix = new Matrix4();
@@ -173,25 +184,44 @@ export class TrafficAI {
     });
   }
 
-  /** Horn at (x, z): everyone close by pulls left, flashing and rocking. */
-  honk(x: number, z: number): number {
-    let heard = 0;
+  /** Horn: everyone close by pulls left, flashing and rocking. */
+  honk(scooter: Scooter): void {
+    const { x, z } = scooter.position;
     for (const vehicle of this.vehicles) {
       const { collider } = vehicle;
       if (Math.hypot(collider.x - x, collider.z - z) > HORN_RANGE) continue;
       vehicle.giveWay = GIVE_WAY_SECONDS;
       vehicle.wobble = Math.max(vehicle.wobble, 0.7);
-      heard++;
+      const sameWay = Math.cos(collider.yaw - scooter.heading) > 0.5;
+      if (sameWay && lead(collider, scooter) < -1) vehicle.passWindow = 5;
     }
-    return heard;
   }
 
   /** Advances driving by one fixed step and collides with the player. */
-  step(dt: number, scooter: Scooter): void {
+  step(dt: number, scooter: Scooter): Readonly<TrafficReport> {
     this.time += dt;
+    const { report } = this;
+    report.impact = 0;
+    report.passes = 0;
     for (const vehicle of this.vehicles) {
       this.drive(vehicle, dt);
-      this.collide(vehicle, scooter);
+      const impact = this.collide(vehicle, scooter);
+      report.impact = Math.max(report.impact, impact);
+      if (vehicle.passWindow <= 0) continue;
+      vehicle.passWindow = impact > 0 ? 0 : vehicle.passWindow - dt;
+      if (vehicle.passWindow > 0 && lead(vehicle.collider, scooter) > 1.5) {
+        vehicle.passWindow = 0;
+        report.passes++;
+      }
+    }
+    return report;
+  }
+
+  /** Sends vehicles near a respawn point further down their lane. */
+  makeRoom(x: number, z: number): void {
+    for (const vehicle of this.vehicles) {
+      const { collider } = vehicle;
+      if (Math.hypot(collider.x - x, collider.z - z) < 10) vehicle.d += 24;
     }
   }
 
@@ -275,6 +305,7 @@ export class TrafficAI {
           spin: 0,
           giveWay: 0,
           wobble: 0,
+          passWindow: 0,
           stunned: 0,
           height: 0,
           collider: {
@@ -374,11 +405,11 @@ export class TrafficAI {
     v.collider.yaw = heading;
   }
 
-  private collide(v: Vehicle, scooter: Scooter): void {
+  private collide(v: Vehicle, scooter: Scooter): number {
     const { position, radius } = scooter;
     // Slightly slimmer than the static-wall radius: near misses are the fun.
     const hit = findContact(position.x, position.z, radius * 0.7, v.collider);
-    if (!hit) return;
+    if (!hit) return 0;
     const { nx, nz, depth } = hit;
     const sin = Math.sin(v.collider.yaw);
     const cos = Math.cos(v.collider.yaw);
@@ -389,7 +420,7 @@ export class TrafficAI {
       sin * v.speed,
       cos * v.speed,
     );
-    if (impact < 1) return;
+    if (impact < 1) return impact;
     scooter.triggerBump(clamp(impact / 8, 0.5, 1.4));
     v.stunned = 0.9;
     v.speed *= 0.25;
@@ -397,5 +428,13 @@ export class TrafficAI {
     // Shoved sideways, away from the player.
     const away = -(nx * cos - nz * sin);
     v.lateral = clamp(v.lateral + away * 0.2, -MAX_RIGHT, MAX_LEFT);
+    return impact;
   }
+}
+
+/** How far the scooter is ahead of a vehicle, along the vehicle's heading. */
+function lead(vehicle: BoxCollider, scooter: Scooter): number {
+  const dx = scooter.position.x - vehicle.x;
+  const dz = scooter.position.z - vehicle.z;
+  return dx * Math.sin(vehicle.yaw) + dz * Math.cos(vehicle.yaw);
 }

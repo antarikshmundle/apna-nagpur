@@ -33,6 +33,9 @@ export class InputManager {
   /** Fired on R: put the scattered santra carts back. */
   onReset: (() => void) | null = null;
 
+  /** Fired on P (or Escape, to leave): toggle photo mode. */
+  onPhoto: ((leaveOnly: boolean) => void) | null = null;
+
   private readonly keys = new Set<string>();
   private readonly touches = new Set<InputAction>();
   private enabled = false;
@@ -72,13 +75,18 @@ export class InputManager {
     window.removeEventListener("blur", this.reset);
     this.onHorn = null;
     this.onReset = null;
+    this.onPhoto = null;
     this.reset();
   }
 
   private readonly handleKeyDown = (event: KeyboardEvent): void => {
     // Leave browser shortcuts (Ctrl+W, Cmd+R...) alone.
     if (!this.enabled || event.ctrlKey || event.metaKey || event.altKey) return;
-    if (event.code === "KeyR" && !event.repeat) this.onReset?.();
+    if (!event.repeat) {
+      if (event.code === "KeyR") this.onReset?.();
+      if (event.code === "KeyP") this.onPhoto?.(false);
+      if (event.code === "Escape") this.onPhoto?.(true);
+    }
     const action = KEY_MAP[event.code];
     if (!action) return;
     event.preventDefault();

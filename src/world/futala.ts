@@ -1,5 +1,6 @@
 import { CylinderGeometry, SphereGeometry } from "three";
 import { MeshBatcher } from "@/engine/MeshBatcher";
+import type { Point } from "@/types";
 import {
   addInstances,
   addSign,
@@ -12,11 +13,6 @@ import {
 } from "./context";
 import { LakeWater } from "./LakeWater";
 import type { SignId } from "./SignageGenerator";
-
-export interface Point {
-  x: number;
-  z: number;
-}
 
 const WATER_LEVEL = -0.4;
 
@@ -125,22 +121,25 @@ export function buildFutala(ctx: WorldContext, westEdge: number): LakeWater {
     [0.68, "barfi", 0xf2b01e],
     [0.88, "paan", 0x4a8f3c],
   ];
-  for (const [fraction, sign, color] of stalls)
-    addKiosk(ctx, kiosks, lakeStart + span * fraction, sign, color);
+  for (const [fraction, sign, color] of stalls) {
+    const s = lakeStart + span * fraction;
+    const spot = path.at(s, path.outerEdge(s, -1) + 1.7);
+    addKiosk(ctx, kiosks, spot, spot.heading + Math.PI / 2, sign, color);
+  }
   kiosks.build(root);
   return water;
 }
 
-function addKiosk(
+/** Food stall whose counter faces local +Z; stands at footpath height. */
+export function addKiosk(
   ctx: WorldContext,
   batch: MeshBatcher,
-  s: number,
+  { x, z }: Point,
+  yaw: number,
   sign: SignId,
   color: number,
 ): void {
-  const { path, solid } = ctx;
-  const { x, z, heading } = path.at(s, path.outerEdge(s, -1) + 1.7);
-  const yaw = heading + Math.PI / 2; // Counter faces the road.
+  const { solid } = ctx;
   setFrame(batch, x, z, yaw);
   batch.add(solid, box(3, 1.05, 1.5, color), [0, 0.68, 0]);
   batch.add(solid, box(3.2, 0.08, 1.8, 0xd8d4cc), [0, 1.24, 0.05]);

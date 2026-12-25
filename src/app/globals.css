@@ -16,6 +16,9 @@
     env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 
+/* Phones held sideways. */
+@custom-variant short (@media (max-height: 480px));
+
 body {
   background: var(--color-night);
   color: #fff;

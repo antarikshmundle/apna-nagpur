@@ -18,7 +18,14 @@ import {
 import { createCanvasTexture } from "@/engine/canvasTexture";
 import { disposeObject3D } from "@/engine/dispose";
 import { MeshBatcher } from "@/engine/MeshBatcher";
-import type { BoxCollider, Collider, Speedbreaker, ZoneName } from "@/types";
+import type {
+  BoxCollider,
+  Collider,
+  MapData,
+  Point,
+  Speedbreaker,
+  ZoneName,
+} from "@/types";
 import { castToTallBoxes, findContact } from "./collision";
 import {
   addInstances,
@@ -27,7 +34,7 @@ import {
   seededRandom,
   type WorldContext,
 } from "./context";
-import { addWall, buildFutala, lakeShore } from "./futala";
+import { addKiosk, addWall, buildFutala, lakeShore } from "./futala";
 import type { LakeWater } from "./LakeWater";
 import { RoadPath } from "./RoadPath";
 import { buildRoads, RING_RADIUS, surfaceHeight } from "./roads";
@@ -47,6 +54,10 @@ export class NagpurWorld {
   readonly speedbreakers: Speedbreaker[] = [];
   /** Left lane south of the roundabout, facing the Zero Mile. */
   readonly spawn = { x: 2.6, z: -28, heading: 0 };
+
+  /** Delivery stops, both in the left lane of the loop. */
+  readonly pickup: Point;
+  readonly dropoff: Point;
 
   readonly path = new RoadPath();
   readonly signs: SignageGenerator;
@@ -73,13 +84,21 @@ export class NagpurWorld {
     buildZeroMile(ctx);
     buildSitabuldi(ctx);
     this.water = buildFutala(ctx, EDGE.west);
+    this.pickup = this.addPickupTapri(ctx);
+    const dropS = this.path.marks.lakeEnd - 42;
+    this.dropoff = this.path.at(dropS, 2.4);
     this.addCompoundWall(ctx);
     this.scatterTrees(ctx);
     this.addTrees(ctx);
     this.addLamps(ctx);
-    this.tallBoxes = this.colliders.filter(
-      (c): c is BoxCollider => "tall" in c && c.tall === true,
-    );
+    // Round metro pillars are close enough to square for sight lines.
+    this.tallBoxes = this.colliders
+      .filter((c) => c.tall)
+      .map((c) =>
+        "radius" in c
+          ? { x: c.x, z: c.z, halfX: c.radius, halfZ: c.radius, yaw: 0 }
+          : c,
+      );
   }
 
   update(dt: number): void {
@@ -123,6 +142,40 @@ export class NagpurWorld {
     this.object.removeFromParent();
     disposeObject3D(this.object);
     this.signs.dispose();
+  }
+
+  mapData(): MapData {
+    const { path } = this;
+    const { marketStart, marketEnd, lakeStart, lakeEnd } = path.marks;
+    const outline: Point[] = [];
+    for (let s = 0; s < path.length; s += 6) outline.push(path.at(s));
+    // Initials sit inside the loop, clear of the line.
+    return {
+      outline,
+      labels: [
+        { text: "ZM", ...path.at(90, 50) },
+        { text: "SB", ...path.at((marketStart + marketEnd) / 2, 50) },
+        { text: "FL", ...path.at((lakeStart + lakeEnd) / 2, 50) },
+      ],
+    };
+  }
+
+  /** Tarri poha stall between Zero Mile and the market; returns its zone. */
+  private addPickupTapri(ctx: WorldContext): Point {
+    const { path } = this;
+    const s = path.marks.marketStart - 4;
+    const stall = path.at(s, path.outerEdge(s, 1) + 1.1);
+    const yaw = stall.heading - Math.PI / 2;
+    const batch = new MeshBatcher();
+    batch.add(
+      ctx.solid,
+      box(2.4, 0.15, 3.8, 0xb09a83),
+      [stall.x, 0.075, stall.z],
+      [0, stall.heading, 0],
+    );
+    addKiosk(ctx, batch, stall, yaw, "tarriPoha", 0xe4572e);
+    batch.build(this.object);
+    return path.at(s, 2.6);
   }
 
   /** Dusty earth with the lake cut out of its western side. */

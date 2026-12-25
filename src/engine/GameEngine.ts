@@ -4,30 +4,52 @@ import {
   Scene,
   WebGLRenderer,
 } from "three";
+import { MissionBeacon } from "@/entities/MissionBeacon";
 import { SantraCarts } from "@/entities/SantraCarts";
 import { Scooter } from "@/entities/Scooter";
 import { StrayCows } from "@/entities/StrayCows";
 import { TrafficAI } from "@/entities/TrafficAI";
-import type { BoxCollider, HudStats, Speedbreaker } from "@/types";
+import type {
+  BoxCollider,
+  HudStats,
+  InputState,
+  MapData,
+  MissionResult,
+  Speedbreaker,
+  ToastTone,
+} from "@/types";
 import { GoldenHour } from "@/world/GoldenHour";
 import { collideScooter, toLocal } from "@/world/collision";
 import { NagpurWorld } from "@/world/NagpurWorld";
 import { SignageGenerator } from "@/world/SignageGenerator";
 import { AdaptiveResolution } from "./AdaptiveResolution";
 import type { AudioEngine } from "./AudioEngine";
-import { ChaseCamera } from "./ChaseCamera";
+import { ChaseCamera, type Clearance } from "./ChaseCamera";
 import type { InputManager } from "./InputManager";
+import { MissionManager } from "./MissionManager";
+import { PhotoCamera } from "./PhotoCamera";
 
 const FIXED_STEP = 1 / 120;
 const MAX_FRAME_DELTA = 0.1;
 const MAX_PIXEL_RATIO = 1.5;
 const HUD_INTERVAL = 0.1;
+/** Photo mode runs the city in slow motion. */
+const PHOTO_TIME_SCALE = 0.12;
+const HANDS_OFF: Readonly<InputState> = {
+  throttle: 0,
+  brake: 0,
+  steer: 0,
+  handbrake: false,
+};
 
 export interface GameEngineOptions {
   container: HTMLElement;
   input: InputManager;
   audio: AudioEngine;
   onStats: (stats: HudStats) => void;
+  onToast: (text: string, tone: ToastTone) => void;
+  onMissionEnd: (result: MissionResult) => void;
+  onPhotoMode: (active: boolean) => void;
 }
 
 /**
@@ -39,11 +61,15 @@ export class GameEngine {
   private readonly container: HTMLElement;
   private readonly input: InputManager;
   private readonly audio: AudioEngine;
-  private readonly onStats: (stats: HudStats) => void;
+  private readonly onStats: GameEngineOptions["onStats"];
+  private readonly onPhotoMode: GameEngineOptions["onPhotoMode"];
 
   private readonly renderer: WebGLRenderer;
   private readonly scene = new Scene();
   private readonly chase: ChaseCamera;
+  private readonly photo: PhotoCamera;
+  private readonly mission: MissionManager;
+  private readonly beacon = new MissionBeacon();
   private readonly lighting: GoldenHour;
   private readonly world: NagpurWorld;
   /** Speedbreaker under the scooter, so each crossing bumps once. */
@@ -61,6 +87,7 @@ export class GameEngine {
 
   private lastSize = { width: 0, height: 0, ratio: 0 };
   private playing = false;
+  private photoMode = false;
   private frameId = 0;
   private lastTime = -1;
   private accumulator = 0;
@@ -73,11 +100,20 @@ export class GameEngine {
     return SignageGenerator.loadFonts();
   }
 
-  constructor({ container, input, audio, onStats }: GameEngineOptions) {
+  constructor({
+    container,
+    input,
+    audio,
+    onStats,
+    onToast,
+    onMissionEnd,
+    onPhotoMode,
+  }: GameEngineOptions) {
     this.container = container;
     this.input = input;
     this.audio = audio;
     this.onStats = onStats;
+    this.onPhotoMode = onPhotoMode;
 
     this.renderer = new WebGLRenderer({
       antialias: true,
@@ -95,9 +131,20 @@ export class GameEngine {
     this.lighting = new GoldenHour(this.scene, coarsePointer ? 1024 : 2048);
     const world = new NagpurWorld(this.renderer.capabilities.getMaxAnisotropy());
     this.world = world;
-    this.chase = new ChaseCamera((x, z, dirX, dirZ, max) =>
-      world.clearance(x, z, dirX, dirZ, max),
-    );
+    const clearance: Clearance = (x, z, dirX, dirZ, max) =>
+      world.clearance(x, z, dirX, dirZ, max);
+    this.chase = new ChaseCamera(clearance);
+    this.photo = new PhotoCamera(this.chase.camera, canvas, clearance);
+    this.mission = new MissionManager({
+      pickup: world.pickup,
+      dropoff: world.dropoff,
+      onToast,
+      onEnd: (result) => {
+        // Hands off the bars while the result card is up.
+        input.setEnabled(false);
+        onMissionEnd(result);
+      },
+    });
     this.traffic = new TrafficAI(world);
     this.cows = new StrayCows(world);
     this.carts = new SantraCarts(world);
@@ -108,6 +155,7 @@ export class GameEngine {
       this.traffic.object,
       this.cows.object,
       this.carts.object,
+      this.beacon.object,
     );
     this.scooter.spawn(world.spawn.x, world.spawn.z, world.spawn.heading);
 
@@ -124,8 +172,47 @@ export class GameEngine {
     if (this.playing) return;
     this.playing = true;
     this.input.onHorn = this.honk;
-    this.input.onReset = () => this.carts.reset();
+    this.input.onReset = this.resetCarts;
+    this.input.onPhoto = (leaveOnly) => {
+      if (this.photoMode || !leaveOnly) this.setPhotoMode(!this.photoMode);
+    };
     this.input.setEnabled(true);
+    this.mission.reset({ hint: true });
+  }
+
+  /** Back to the Zero Mile start line for another delivery. */
+  playAgain(): void {
+    const { x, z, heading } = this.world.spawn;
+    this.traffic.makeRoom(x, z);
+    this.scooter.spawn(x, z, heading);
+    this.chase.snapBehind(heading);
+    this.carts.reset();
+    this.mission.reset({ hint: true });
+    this.input.setEnabled(true);
+  }
+
+  /** Closes the result card and keeps riding from here. */
+  freeRoam(): void {
+    this.mission.reset();
+    this.input.setEnabled(true);
+  }
+
+  readonly resetCarts = (): void => {
+    if (!this.photoMode) this.carts.reset();
+  };
+
+  setPhotoMode(active: boolean): void {
+    if (!this.playing || active === this.photoMode) return;
+    this.photoMode = active;
+    // The HUD unmounts, so a held touch button would never report release.
+    this.input.reset();
+    if (active) this.photo.enter(this.scooter);
+    else this.photo.exit();
+    this.onPhotoMode(active);
+  }
+
+  mapData(): MapData {
+    return this.world.mapData();
   }
 
   dispose(): void {
@@ -135,11 +222,14 @@ export class GameEngine {
     document.removeEventListener("visibilitychange", this.handleVisibility);
     this.input.onHorn = null;
     this.input.onReset = null;
+    this.input.onPhoto = null;
+    this.photo.exit();
     this.input.setEnabled(false);
     this.scooter.dispose();
     this.traffic.dispose();
     this.cows.dispose();
     this.carts.dispose();
+    this.beacon.dispose();
     this.world.dispose();
     this.lighting.dispose();
     this.scene.clear();
@@ -155,35 +245,40 @@ export class GameEngine {
     // A stalled tab must not turn into one giant physics leap.
     const dt = Math.min(Math.max(elapsed, 0), MAX_FRAME_DELTA);
 
-    this.traffic.observe(this.scooter, this.obstacles);
-    this.accumulator += dt;
+    const { scooter, mission, photoMode } = this;
+    const controls = photoMode ? HANDS_OFF : this.input.state;
+    const simDt = photoMode ? dt * PHOTO_TIME_SCALE : dt;
+
+    this.traffic.observe(scooter, this.obstacles);
+    this.accumulator += simDt;
     while (this.accumulator >= FIXED_STEP) {
-      this.scooter.step(FIXED_STEP, this.input.state);
-      this.traffic.step(FIXED_STEP, this.scooter);
-      this.cows.collide(this.scooter);
-      this.carts.collide(this.scooter);
-      // Walls last: whatever shoves the player, they stay on the map.
-      collideScooter(this.scooter, this.world.colliders);
-      this.checkSpeedbreakers();
+      this.step(controls);
       this.accumulator -= FIXED_STEP;
     }
-    this.scooter.surfaceHeight = this.world.surfaceHeight(
-      this.scooter.position.x,
-      this.scooter.position.z,
-    );
+    const { x, z } = scooter.position;
+    scooter.surfaceHeight = this.world.surfaceHeight(x, z);
     this.world.update(dt);
     const alpha = this.accumulator / FIXED_STEP;
-    this.scooter.render(alpha, dt);
+    scooter.render(alpha, simDt);
     this.traffic.render(alpha, FIXED_STEP);
-    this.cows.update(dt, this.scooter);
-    this.carts.update(dt, this.scooter);
+    if (this.cows.update(simDt, scooter) > 0) mission.addStyle("cow");
+    this.carts.update(simDt, scooter);
 
-    if (this.playing) {
+    // Photo mode stops the delivery clock and hides its beacon.
+    if (this.playing && !photoMode) mission.update(simDt, x, z, scooter.speed);
+    scooter.carryingPoha = mission.delivering;
+    const beaconTarget = this.playing && !photoMode ? mission.target : null;
+    this.beacon.update(dt, beaconTarget, x, z);
+
+    if (photoMode) {
+      this.photo.update(scooter, dt);
+      this.audio.update(0, 0);
+    } else if (this.playing) {
       this.resolution.sample(elapsed);
-      this.chase.follow(this.scooter, dt);
-      this.audio.update(this.scooter.speedRatio, this.input.state.throttle);
+      this.chase.follow(scooter, dt);
+      this.audio.update(scooter.speedRatio, controls.throttle);
     } else {
-      this.chase.orbit(this.scooter, dt);
+      this.chase.orbit(scooter, dt);
     }
     this.lighting.update(
       this.scooter.object.position,
@@ -193,10 +288,25 @@ export class GameEngine {
     this.publishStats(elapsed);
   };
 
+  /** One fixed physics step, reporting what happened to the mission. */
+  private step(controls: Readonly<InputState>): void {
+    const { scooter, mission } = this;
+    scooter.step(FIXED_STEP, controls);
+    const { impact, passes } = this.traffic.step(FIXED_STEP, scooter);
+    mission.crash("traffic", impact);
+    for (let i = 0; i < passes; i++) mission.addStyle("pass");
+    mission.crash("cow", this.cows.collide(scooter));
+    if (this.carts.collide(scooter)) mission.addStyle("cart");
+    // Walls last: whatever shoves the player, they stay on the map.
+    mission.crash("wall", collideScooter(scooter, this.world.colliders));
+    this.checkSpeedbreakers();
+  }
+
   private readonly honk = (): void => {
+    if (this.photoMode) return;
     const { x, z } = this.scooter.position;
     this.audio.horn();
-    this.traffic.honk(x, z);
+    this.traffic.honk(this.scooter);
     if (this.cows.honk(x, z) > 0) this.audio.moo();
   };
 
@@ -210,8 +320,10 @@ export class GameEngine {
         return Math.abs(across) < halfX && Math.abs(along) < halfZ;
       }) ?? null;
     // Crawling over is smooth; the faster the crossing, the harder the kick.
-    if (breaker && breaker !== this.activeBreaker && scooter.speed > 3)
+    if (breaker && breaker !== this.activeBreaker && scooter.speed > 3) {
       scooter.triggerBump(Math.min(scooter.speed / 11, 1.5));
+      this.mission.crossSpeedbreaker(scooter.speed);
+    }
     this.activeBreaker = breaker;
   }
 
@@ -229,6 +341,11 @@ export class GameEngine {
       fps: this.fps,
       drifting: this.scooter.drift > 0.5,
       zone: this.world.zoneAt(x, z),
+      x,
+      z,
+      heading: this.scooter.heading,
+      target: this.mission.target,
+      mission: this.mission.status,
     });
   }
 

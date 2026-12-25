@@ -3,7 +3,7 @@ import type { Scooter } from "@/entities/Scooter";
 import { clamp, lerp, Spring } from "./math";
 
 /** Free distance from a point along a horizontal direction. */
-type Clearance = (
+export type Clearance = (
   x: number,
   z: number,
   dirX: number,
@@ -45,6 +45,12 @@ export class ChaseCamera {
     // The chase springs take over from wherever the orbit left off.
     this.yaw.value = angle - Math.PI;
     this.distance.value = 4.4;
+  }
+
+  /** Cuts straight to behind the scooter, after a respawn. */
+  snapBehind(heading: number): void {
+    this.yaw.value = heading;
+    this.yaw.velocity = 0;
   }
 
   follow(scooter: Scooter, dt: number): void {

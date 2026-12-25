@@ -104,8 +104,12 @@ export class SantraCarts {
     );
   }
 
-  /** Must run in the physics step, right after the scooter moves. */
-  collide(scooter: Scooter): void {
+  /**
+   * Must run in the physics step, right after the scooter moves. Returns true
+   * when a pile goes flying.
+   */
+  collide(scooter: Scooter): boolean {
+    let smashed = false;
     for (const cart of this.carts) {
       const { position, radius } = scooter;
       const hit = findContact(position.x, position.z, radius, cart.collider);
@@ -120,8 +124,12 @@ export class SantraCarts {
       const shove = Math.min(impact * 0.22, 2.6);
       cart.velocityX -= nx * shove;
       cart.velocityZ -= nz * shove;
-      if (impact > SPILL_SPEED && cart.spilled < 0) this.spill(cart, vx, vz);
+      if (impact > SPILL_SPEED && cart.spilled < 0) {
+        this.spill(cart, vx, vz);
+        smashed = true;
+      }
     }
+    return smashed;
   }
 
   /** Restores every disturbed cart at once (the R key). */

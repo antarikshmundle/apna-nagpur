@@ -78,16 +78,23 @@ export function findContact(
   return contact;
 }
 
-/** Pushes the scooter out of every obstacle it overlaps. */
+/**
+ * Pushes the scooter out of every obstacle it overlaps. Returns the hardest
+ * closing speed, or 0 if nothing was hit.
+ */
 export function collideScooter(
   scooter: Scooter,
   colliders: readonly Collider[],
-): void {
+): number {
+  let hardest = 0;
   const { position, radius } = scooter;
   for (const collider of colliders) {
     const hit = findContact(position.x, position.z, radius, collider);
-    if (hit) scooter.resolveContact(hit.nx, hit.nz, hit.depth);
+    if (!hit) continue;
+    const impact = scooter.resolveContact(hit.nx, hit.nz, hit.depth);
+    hardest = Math.max(hardest, impact);
   }
+  return hardest;
 }
 
 /** Distance along a unit ray to the first tall box, or `maxDistance`. */

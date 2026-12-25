@@ -44,6 +44,8 @@ interface Cow {
   /** 0 at home, 1 fully out of the way. */
   progress: number;
   wantsAside: boolean;
+  /** Honked at by the player and not bumped since. */
+  clean: boolean;
   /** 0 standing, 1 lying down. */
   lying: number;
   asideFor: number;
@@ -104,26 +106,46 @@ export class StrayCows {
     for (const cow of this.cows) {
       if (Math.hypot(cow.collider.x - x, cow.collider.z - z) > HORN_RANGE)
         continue;
-      if (!cow.wantsAside) heard++;
+      if (!cow.wantsAside) {
+        heard++;
+        cow.clean = true;
+      }
       cow.wantsAside = true;
       cow.asideFor = 0;
     }
     return heard;
   }
 
-  /** Cows never budge when bumped; the scooter just bounces off. */
-  collide(scooter: Scooter): void {
-    collideScooter(scooter, this.obstacles);
+  /**
+   * Cows never budge when bumped; the scooter just bounces off. Returns the
+   * closing speed of the hit.
+   */
+  collide(scooter: Scooter): number {
+    const impact = collideScooter(scooter, this.obstacles);
+    if (impact > 1) {
+      const { x, z } = scooter.position;
+      for (const cow of this.cows)
+        if (Math.hypot(cow.collider.x - x, cow.collider.z - z) < 3)
+          cow.clean = false;
+    }
+    return impact;
   }
 
-  update(dt: number, scooter: Scooter): void {
+  /** Returns how many cows just finished clearing the road untouched. */
+  update(dt: number, scooter: Scooter): number {
     this.time += dt;
+    let cleared = 0;
     this.cows.forEach((cow, i) => {
       this.behave(cow, dt, scooter);
+      if (cow.clean && cow.progress === 1) {
+        cow.clean = false;
+        cleared++;
+      }
       this.pose(cow, i);
     });
     for (const mesh of [this.bodies, this.heads, this.legs])
       mesh.instanceMatrix.needsUpdate = true;
+    return cleared;
   }
 
   dispose(): void {
@@ -175,6 +197,7 @@ export class StrayCows {
           restsLying: lying,
           progress: 0,
           wantsAside: false,
+          clean: false,
           lying: lying ? 1 : 0,
           asideFor: 0,
           stride: 0,

@@ -44,6 +44,8 @@ export interface ScooterModel {
   rearWheel: Group;
   rider: Group;
   tailLight: MeshStandardMaterial;
+  /** Steel poha dabba on the rear rack, shown during deliveries. */
+  cargo: Group;
 }
 
 /** Extrudes a side-view outline of [z, y] points across the scooter's width. */
@@ -333,8 +335,19 @@ export function createScooterModel(): ScooterModel {
   person.build(rider);
   sprung.add(rider);
 
+  const cargo = new Group();
+  new MeshBatcher()
+    .add(metal, new CylinderGeometry(0.17, 0.17, 0.26, 18), [0, 1.0, -0.8])
+    .add(helmet, new CylinderGeometry(0.178, 0.178, 0.05, 18), [0, 1.0, -0.8])
+    .add(metal, new CylinderGeometry(0.12, 0.175, 0.05, 18), [0, 1.155, -0.8])
+    .add(plastic, new SphereGeometry(0.03, 8, 6), [0, 1.195, -0.8])
+    .build(cargo);
+  cargo.visible = false;
+  sprung.add(cargo);
+
   return {
     root,
+    cargo,
     lean,
     sprung,
     frontFork,

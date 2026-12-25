@@ -336,7 +336,7 @@ function buildViaduct(ctx: WorldContext): void {
     )
     .merge();
   addInstances(root, pillar, ctx.solid, pillars);
-  for (const { x, z } of pillars) ctx.colliders.push({ x, z, radius: 1.15 });
+  for (const { x, z } of pillars) ctx.colliders.push({ x, z, radius: 1.15, tall: true });
 
   const deck = new MeshBatcher();
   const length = 800;

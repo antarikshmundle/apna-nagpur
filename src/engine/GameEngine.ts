@@ -164,11 +164,14 @@ export class GameEngine {
       cleanups.push(() => world.dispose());
       const clearance: Clearance = (x, z, dirX, dirZ, max) =>
         world.clearance(x, z, dirX, dirZ, max);
-      this.chase = new ChaseCamera(clearance);
+      const pillarClearance: Clearance = (x, z, dirX, dirZ, distance) =>
+        world.pillarClearance(x, z, dirX, dirZ, distance);
+      this.chase = new ChaseCamera(clearance, pillarClearance);
       this.photo = new PhotoCamera(
         this.chase.camera,
         canvas,
         clearance,
+        pillarClearance,
         (y, z, dirY, dirZ, max) =>
         world.deckClearance(y, z, dirY, dirZ, max),
       );
@@ -440,6 +443,8 @@ export class GameEngine {
     style.width = `${width}px`;
     style.height = `${height}px`;
     // One call, as setPixelRatio and setSize would each allocate a new buffer.
+    // Known limitation: while playing, the browser first waits for all queued
+    // GPU frames, which stalls for about 65 ms on integrated graphics.
     this.renderer.setDrawingBufferSize(
       width,
       height,

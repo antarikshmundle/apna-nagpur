@@ -44,6 +44,7 @@ export class PhotoCamera {
     private readonly camera: PerspectiveCamera,
     private readonly surface: HTMLElement,
     private readonly clearance: Clearance,
+    private readonly pillarClearance: Clearance,
     private readonly deckClearance: DeckClearance,
   ) {
     this.calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -107,7 +108,8 @@ export class PhotoCamera {
     const wanted = flat * radius;
     const free = this.clearance(x, z, sin, cos, wanted) / wanted;
     this.wallRoom = Math.min(easeRoom(this.wallRoom, free, dt), free);
-    const reach = wanted * this.wallRoom;
+    const reach = this.pillarClearance(x, z, sin, cos, wanted * this.wallRoom);
+    this.wallRoom = reach / wanted;
     // With a wall in the way, look down on the rider instead of through them.
     const above = Math.sqrt(Math.max(MIN_DISTANCE ** 2 - reach ** 2, 0));
     this.camera.position.set(

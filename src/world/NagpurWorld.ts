@@ -25,6 +25,7 @@ import { disposeObject3D } from "@/engine/dispose";
 import { MeshBatcher } from "@/engine/MeshBatcher";
 import type {
   BoxCollider,
+  CircleCollider,
   Collider,
   MapData,
   Point,
@@ -66,6 +67,8 @@ const VIEW_DISTANCE = 300;
 const MAX_TREES = 330;
 /** Air kept between a camera and the walls, so none shows from inside. */
 const CAMERA_MARGIN = 0.5;
+/** Round obstacles below this radius may pass between camera and rider. */
+const SLIM_RADIUS = 1.5;
 /** Metro deck, train and wire in cross-section: x is up, z is north. */
 const DECK: BoxCollider = { x: 11.5, z: METRO_Z, halfX: 3.7, halfZ: 5, yaw: 0 };
 
@@ -90,6 +93,8 @@ export class NagpurWorld {
   private readonly tallBoxes: BoxCollider[];
   /** The same, grown by the margin that cameras keep. */
   private readonly cameraBoxes: BoxCollider[];
+  /** Metro piers: too thin to push the camera about, but not to be inside. */
+  private readonly pillars: CircleCollider[];
   /** Scenery that can be skipped once it is lost in the haze. */
   private readonly distant: { object: Object3D; sphere: Sphere }[] = [];
 
@@ -135,7 +140,9 @@ export class NagpurWorld {
       if (child instanceof Mesh && child.material === this.signs.material)
         child.castShadow = false;
     this.tallBoxes = this.colliders.filter((c) => c.tall).flatMap(toBoxes);
-    this.cameraBoxes = this.tallBoxes.map((box) => ({
+    this.pillars = this.colliders.filter(isPillar);
+    const walls = this.colliders.filter((c) => c.tall && !isPillar(c));
+    this.cameraBoxes = walls.flatMap(toBoxes).map((box) => ({
       ...box,
       halfX: box.halfX + CAMERA_MARGIN,
       halfZ: box.halfZ + CAMERA_MARGIN,
@@ -186,6 +193,31 @@ export class NagpurWorld {
     maxDistance: number,
   ): number {
     return castToTallBoxes(this.cameraBoxes, x, z, dirX, dirZ, maxDistance);
+  }
+
+  /**
+   * Keeps a camera out of the metro piers. One that merely stands between the
+   * camera and the rider does not count.
+   * @param distance Where the camera wants to be along the ray.
+   */
+  pillarClearance(
+    x: number,
+    z: number,
+    dirX: number,
+    dirZ: number,
+    distance: number,
+  ): number {
+    for (const pillar of this.pillars) {
+      const dx = pillar.x - x;
+      const dz = pillar.z - z;
+      const along = dx * dirX + dz * dirZ;
+      const across = dx * dirZ - dz * dirX;
+      const radius = pillar.radius + CAMERA_MARGIN;
+      const halfChord = Math.sqrt(Math.max(radius * radius - across * across, 0));
+      if (Math.abs(distance - along) < halfChord)
+        return Math.max(along - halfChord, 0);
+    }
+    return distance;
   }
 
   /** The same towards the metro line overhead, which runs along X. */
@@ -458,6 +490,12 @@ function createCrown(material: MeshLambertMaterial): BufferGeometry {
   const compact = crown.toNonIndexed();
   crown.dispose();
   return compact;
+}
+
+function isPillar(collider: Collider): collider is CircleCollider {
+  return (
+    collider.tall === true && "radius" in collider && collider.radius < SLIM_RADIUS
+  );
 }
 
 /** Sight lines only need rough shapes: a circle becomes a star of squares. */

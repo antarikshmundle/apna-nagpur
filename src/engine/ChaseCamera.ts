@@ -38,7 +38,10 @@ export class ChaseCamera {
   private portraitFov = 0;
   private time = 0;
 
-  constructor(private readonly clearance: Clearance) {
+  constructor(
+    private readonly clearance: Clearance,
+    private readonly pillarClearance: Clearance,
+  ) {
     this.calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   }
 
@@ -112,8 +115,11 @@ export class ChaseCamera {
     for (const side of WHISKERS)
       limit = Math.min(limit, this.freeRoom(position, angle + side, distance) * 1.25);
     // Gliding in early keeps the picture calm; the wall itself is absolute.
-    this.room = Math.min(easeRoom(this.room, limit, dt), free);
-    const reach = distance * this.room;
+    const { x, z } = position;
+    const goal = this.pillarClearance(x, z, sin, cos, distance * limit) / distance;
+    const eased = Math.min(easeRoom(this.room, goal, dt), free);
+    const reach = this.pillarClearance(x, z, sin, cos, distance * eased);
+    this.room = reach / distance;
     this.camera.position.set(
       position.x + sin * reach,
       lerp(OVERHEAD, height, this.room),

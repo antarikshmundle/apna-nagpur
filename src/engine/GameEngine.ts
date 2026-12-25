@@ -231,6 +231,7 @@ export class GameEngine {
     await this.warmingUp; // An outdated one still has to tidy up.
     if (isCancelled()) return;
     this.update(0);
+    this.renderTraffic(true);
     this.warmingUp = warmUp(
       this.renderer,
       this.scene,
@@ -328,9 +329,7 @@ export class GameEngine {
     scooter.surfaceHeight = this.world.surfaceHeight(x, z);
     this.world.update(dt, this.chase.camera.position);
     this.metro.update(simDt);
-    const alpha = this.accumulator / FIXED_STEP;
-    scooter.render(alpha, simDt);
-    this.traffic.render(alpha, FIXED_STEP, this.chase.camera.position);
+    scooter.render(this.accumulator / FIXED_STEP, simDt);
     if (this.cows.update(simDt, scooter) > 0) mission.addStyle("cow");
     this.carts.update(simDt, scooter);
 
@@ -353,6 +352,19 @@ export class GameEngine {
     this.lighting.update(
       this.scooter.object.position,
       this.chase.camera.position,
+    );
+    this.renderTraffic();
+  }
+
+  /** Needs this frame's camera and sun, to skip what neither can see. */
+  private renderTraffic(everything = false): void {
+    const { traffic, accumulator, chase, lighting } = this;
+    traffic.render(
+      accumulator / FIXED_STEP,
+      FIXED_STEP,
+      chase.camera,
+      lighting,
+      everything,
     );
   }
 

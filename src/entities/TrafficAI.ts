@@ -3,6 +3,7 @@ import {
   Color,
   DynamicDrawUsage,
   Euler,
+  Frustum,
   Group,
   InstancedMesh,
   Material,
@@ -10,15 +11,19 @@ import {
   Matrix4,
   MeshBasicMaterial,
   MeshLambertMaterial,
+  type PerspectiveCamera,
   Quaternion,
+  Sphere,
   Vector3,
 } from "three";
 import { disposeObject3D } from "@/engine/dispose";
 import { approach, clamp } from "@/engine/math";
 import type { BoxCollider } from "@/types";
+import { SUN_DIRECTION } from "@/world/atmosphere";
 import { findContact } from "@/world/collision";
 import { seededRandom } from "@/world/context";
 import { CIRCUITS } from "@/world/cityPlan";
+import type { GoldenHour } from "@/world/GoldenHour";
 import { LaneRoute } from "@/world/LaneRoute";
 import type { NagpurWorld } from "@/world/NagpurWorld";
 import type { Scooter } from "./Scooter";
@@ -33,6 +38,15 @@ import {
 const SPACING = 135;
 /** Vehicles further from the camera are lost in the haze. */
 const VIEW_DISTANCE = 270;
+/** Ball around any vehicle, with some air for rocking and leaning. */
+const BODY = { height: 0.9, radius: 2 };
+/** Metres from a vehicle to the middle of its shadow on the ground. */
+const SHADOW_SHIFT = {
+  x: (-SUN_DIRECTION.x / SUN_DIRECTION.y) * BODY.height,
+  z: (-SUN_DIRECTION.z / SUN_DIRECTION.y) * BODY.height,
+};
+/** Ball around a vehicle and its whole shadow, centred between the two. */
+const SHADOW_RADIUS = BODY.radius + Math.hypot(SHADOW_SHIFT.x, SHADOW_SHIFT.z);
 const HORN_RANGE = 14;
 const GIVE_WAY_SECONDS = 2.8;
 /** Metres a vehicle pulls to its left for a horn. */
@@ -69,6 +83,8 @@ interface Vehicle {
   /** Seconds left standing still after a collision. */
   stunned: number;
   height: number;
+  /** Drawn in the latest frame, for its picture or just its shadow. */
+  shown: boolean;
   collider: BoxCollider;
 }
 
@@ -80,6 +96,15 @@ interface Hazard {
   speed: number;
   halfWidth: number;
   halfLength: number;
+}
+
+/** An obstacle's place in every lane, valid until it moves. */
+interface LocatedObstacle {
+  source: BoxCollider;
+  x: number;
+  z: number;
+  /** One per route, null where it is out of the way. */
+  hazards: readonly (Hazard | null)[];
 }
 
 /** What happened to the player in one step. */
@@ -110,6 +135,8 @@ export class TrafficAI {
   private readonly wheels: InstancedMesh;
   /** Static and player hazards per route, refreshed once per frame. */
   private readonly hazards: Hazard[][];
+  /** Cows and carts rarely move, and searching a route for them is slow. */
+  private readonly located: LocatedObstacle[] = [];
   private readonly report: TrafficReport = { impact: 0, passes: 0 };
   private time = 0;
   /** Reused for every other vehicle, 120 times a second. */
@@ -131,6 +158,12 @@ export class TrafficAI {
   private readonly unit = new Vector3(1, 1, 1);
   private readonly wheelScale = new Vector3();
   private readonly color = new Color();
+  private readonly viewProjection = new Matrix4();
+  private readonly frustum = new Frustum();
+  private readonly ball = new Sphere();
+  /** Vehicles to draw this frame, and those among them throwing shadows. */
+  private readonly casting: Vehicle[] = [];
+  private readonly plain: Vehicle[] = [];
 
   constructor(private readonly world: NagpurWorld) {
     this.routes = CIRCUITS.map((circuit) => new LaneRoute(world.network, circuit));
@@ -161,6 +194,14 @@ export class TrafficAI {
 
   /** Once per frame: locate the player and obstacles relative to each lane. */
   observe(scooter: Scooter, obstacles: readonly BoxCollider[]): void {
+    const { located } = this;
+    located.length = Math.min(located.length, obstacles.length);
+    obstacles.forEach((source, i) => {
+      const known = located[i];
+      if (known?.source === source && known.x === source.x && known.z === source.z)
+        return;
+      located[i] = this.locate(source);
+    });
     this.routes.forEach((route, i) => {
       const list = this.hazards[i];
       list.length = 0;
@@ -176,16 +217,9 @@ export class TrafficAI {
         halfWidth: scooter.radius,
         halfLength: scooter.radius,
       });
-      for (const { x, z, halfX, halfZ } of obstacles) {
-        const { s, offset } = route.nearest(x, z);
-        if (Math.abs(offset) > 5) continue;
-        list.push({
-          d: s,
-          lateral: offset,
-          speed: 0,
-          halfWidth: Math.min(halfX, halfZ) + 0.15,
-          halfLength: Math.max(halfX, halfZ),
-        });
+      for (const { hazards } of located) {
+        const hazard = hazards[i];
+        if (hazard) list.push(hazard);
       }
     });
   }
@@ -232,17 +266,110 @@ export class TrafficAI {
   }
 
   /**
-   * Draws the vehicles near the camera.
+   * Draws the vehicles in view, and the shadows that fall into it. Call it
+   * once camera and sun are in place, or vehicles pop up at the edges.
    * @param alpha Progress from the previous physics step to the latest.
+   * @param everything Draws what is out of view too, to warm up the GPU.
    */
-  render(alpha: number, stepSize: number, camera: Readonly<Vector3>): void {
-    const { matrix, wheelMatrix, position, rotation, euler, color } = this;
+  render(
+    alpha: number,
+    stepSize: number,
+    camera: PerspectiveCamera,
+    lighting: GoldenHour,
+    everything = false,
+  ): void {
+    this.sortByVisibility(camera, lighting, everything);
+    const { casting, plain } = this;
     const drawn: Record<Kind, number> = { auto: 0, bike: 0 };
-    let wheel = 0;
+    // Shadow throwers go first, so the shadow pass can stop after them.
+    const wheelsCasting = this.pose(casting, alpha, stepSize, drawn, 0);
+    const autosCasting = drawn.auto;
+    const bikesCasting = drawn.bike;
+    const wheels = this.pose(plain, alpha, stepSize, drawn, wheelsCasting);
+    this.commit(this.fleets.auto, drawn.auto, autosCasting);
+    this.commit(this.fleets.bike, drawn.bike, bikesCasting);
+    setCounts(this.wheels, wheels, wheelsCasting);
+  }
+
+  dispose(): void {
+    this.object.removeFromParent();
+    disposeObject3D(this.object);
+    this.located.length = 0;
+    this.hazards.forEach((list) => (list.length = 0));
+    this.casting.length = this.plain.length = 0;
+  }
+
+  /** Finds an obstacle's place in every lane; slow, hence `located`. */
+  private locate(source: BoxCollider): LocatedObstacle {
+    const { x, z, halfX, halfZ } = source;
+    const hazards = this.routes.map((route) => {
+      const { s, offset } = route.nearest(x, z);
+      if (Math.abs(offset) > 5) return null;
+      return {
+        d: s,
+        lateral: offset,
+        speed: 0,
+        halfWidth: Math.min(halfX, halfZ) + 0.15,
+        halfLength: Math.max(halfX, halfZ),
+      };
+    });
+    return { source, x, z, hazards };
+  }
+
+  /** Splits the vehicles worth drawing into `casting` and `plain`. */
+  private sortByVisibility(
+    camera: PerspectiveCamera,
+    lighting: GoldenHour,
+    everything: boolean,
+  ): void {
+    const { casting, plain, frustum, ball } = this;
+    casting.length = plain.length = 0;
+    camera.updateMatrixWorld();
+    frustum.setFromProjectionMatrix(
+      this.viewProjection.multiplyMatrices(
+        camera.projectionMatrix,
+        camera.matrixWorldInverse,
+      ),
+    );
+    const eye = camera.position;
     for (const v of this.vehicles) {
-      const { collider } = v;
-      if (Math.hypot(collider.x - camera.x, collider.z - camera.z) > VIEW_DISTANCE)
-        continue;
+      const { x, z } = v.collider;
+      const wasShown = v.shown;
+      v.shown = false;
+      if (Math.hypot(x - eye.x, z - eye.z) > VIEW_DISTANCE) continue;
+      ball.center.set(x, BODY.height, z);
+      ball.radius = BODY.radius;
+      const inView = everything || frustum.intersectsSphere(ball);
+      let casts = everything || lighting.reachesShadowMap(ball);
+      if (casts && !inView) {
+        // Out of sight, but the low sun may still throw its shadow into view.
+        ball.center.x += SHADOW_SHIFT.x;
+        ball.center.z += SHADOW_SHIFT.z;
+        ball.radius = SHADOW_RADIUS;
+        casts = frustum.intersectsSphere(ball);
+      }
+      if (!inView && !casts) continue;
+      v.shown = true;
+      // Its height was not followed while out of sight.
+      if (!wasShown) v.height = this.world.surfaceHeight(x, z);
+      (casts ? casting : plain).push(v);
+    }
+  }
+
+  /**
+   * Fills the next free instances with these vehicles.
+   * @param drawn Instances used so far, which it counts up.
+   * @param wheel First free wheel; returns the next one.
+   */
+  private pose(
+    vehicles: readonly Vehicle[],
+    alpha: number,
+    stepSize: number,
+    drawn: Record<Kind, number>,
+    wheel: number,
+  ): number {
+    const { matrix, wheelMatrix, position, rotation, euler, color } = this;
+    for (const v of vehicles) {
       const slot = drawn[v.kind]++;
       const lag = v.speed * (1 - alpha) * stepSize;
       const pose = this.routes[v.route].at(v.d - lag, v.lateral);
@@ -278,21 +405,15 @@ export class TrafficAI {
         this.wheels.setMatrixAt(wheel++, wheelMatrix.premultiply(matrix));
       });
     }
-    for (const kind of ["auto", "bike"] as const) {
-      const { base, paint, lights } = this.fleets[kind];
-      for (const mesh of [base, paint, lights]) {
-        mesh.count = drawn[kind];
-        mesh.instanceMatrix.needsUpdate = true;
-        if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-      }
-    }
-    this.wheels.count = wheel;
-    this.wheels.instanceMatrix.needsUpdate = true;
+    return wheel;
   }
 
-  dispose(): void {
-    this.object.removeFromParent();
-    disposeObject3D(this.object);
+  private commit(
+    { base, paint, lights }: Fleet,
+    count: number,
+    casting: number,
+  ): void {
+    for (const mesh of [base, paint, lights]) setCounts(mesh, count, casting);
   }
 
   private populate(models: Record<Kind, VehicleGeometry>): void {
@@ -327,6 +448,7 @@ export class TrafficAI {
           passWindow: 0,
           stunned: 0,
           height: 0,
+          shown: false,
           collider: {
             x: 0,
             z: 0,
@@ -350,6 +472,9 @@ export class TrafficAI {
     mesh.castShadow = castShadow;
     // Instances roam the whole city, so one bounding sphere is meaningless.
     mesh.frustumCulled = false;
+    // See setCounts.
+    mesh.onBeforeShadow = () => (mesh.count = mesh.userData.casting);
+    mesh.onAfterShadow = () => (mesh.count = mesh.userData.count);
     this.object.add(mesh);
     return mesh;
   }
@@ -455,6 +580,18 @@ export class TrafficAI {
     v.lateral = clamp(v.lateral + away * 0.2, -MAX_RIGHT, MAX_LEFT);
     return impact;
   }
+}
+
+/**
+ * Uploads a mesh's instances. The shadow pass draws only the first `casting`
+ * of them, the picture all `count`.
+ */
+function setCounts(mesh: InstancedMesh, count: number, casting: number): void {
+  mesh.count = mesh.userData.count = count;
+  mesh.userData.casting = casting;
+  mesh.visible = count > 0;
+  mesh.instanceMatrix.needsUpdate = true;
+  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
 }
 
 /** Smallest signed turn from one heading to another. */

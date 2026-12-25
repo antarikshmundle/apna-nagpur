@@ -10,6 +10,7 @@ import {
   Mesh,
   MeshBasicMaterial,
   Scene,
+  type Sphere,
   SphereGeometry,
   Sprite,
   SpriteMaterial,
@@ -82,6 +83,17 @@ export class GoldenHour {
     sun.position
       .copy(sun.target.position)
       .addScaledVector(SUN_DIRECTION, SUN_DISTANCE);
+  }
+
+  /** Whether something inside this ball could show up in the shadow map. */
+  reachesShadowMap({ center, radius }: Readonly<Sphere>): boolean {
+    const { lightRight, lightUp, sun } = this;
+    const { position } = sun.target;
+    const reach = SHADOW_EXTENT + radius;
+    return (
+      Math.abs(center.dot(lightRight) - position.dot(lightRight)) < reach &&
+      Math.abs(center.dot(lightUp) - position.dot(lightUp)) < reach
+    );
   }
 
   dispose(): void {

@@ -27,11 +27,19 @@ export function GameCanvas() {
   const [map, setMap] = useState<MapData | null>(null);
   const [result, setResult] = useState<MissionResult | null>(null);
   const [photoMode, setPhotoMode] = useState(false);
+  const [contextLost, setContextLost] = useState(false);
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
     let cancelled = false;
+    const endSession = () => {
+      const session = sessionRef.current;
+      sessionRef.current = null;
+      session?.engine.dispose();
+      session?.input.dispose();
+      session?.audio.dispose();
+    };
 
     // Loaded on demand so three.js never blocks the first paint.
     import("@/engine/GameEngine")
@@ -49,6 +57,7 @@ export function GameCanvas() {
             onToast: (text, tone) => hudRef.current?.toast(text, tone),
             onMissionEnd: setResult,
             onPhotoMode: setPhotoMode,
+            onContextLost: setContextLost,
           });
           sessionRef.current = { engine, input, audio };
           setMap(engine.mapData());
@@ -60,20 +69,18 @@ export function GameCanvas() {
           audio.dispose();
           throw error;
         }
-        setPhase("ready");
+        await sessionRef.current.engine.prepare();
+        if (!cancelled) setPhase("ready");
       })
       .catch((error: unknown) => {
         console.error("Could not start the game engine", error);
+        endSession();
         if (!cancelled) setPhase("failed");
       });
 
     return () => {
       cancelled = true;
-      const session = sessionRef.current;
-      sessionRef.current = null;
-      session?.engine.dispose();
-      session?.input.dispose();
-      session?.audio.dispose();
+      endSession();
     };
   }, []);
 
@@ -126,6 +133,24 @@ export function GameCanvas() {
             setResult(null);
           }}
         />
+      )}
+      {contextLost && (
+        <div
+          role="alert"
+          className="absolute inset-0 flex flex-col items-center justify-center gap-6 bg-night/90 p-6 text-center text-lg text-white"
+        >
+          <p className="max-w-sm">
+            The browser paused the 3D graphics. Your ride continues as soon as
+            they are back.
+          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="h-12 cursor-pointer rounded-lg bg-santra px-6 font-extrabold text-night transition-colors hover:bg-white focus-visible:outline-3 focus-visible:outline-offset-4 focus-visible:outline-white"
+          >
+            Reload the game
+          </button>
+        </div>
       )}
     </main>
   );

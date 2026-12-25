@@ -12,6 +12,16 @@ export type Clearance = (
 ) => number;
 
 const BASE_FOV = 58;
+/** Extra looks to either side of the camera, to see a corner coming. */
+const WHISKERS = [-0.3, 0.3];
+/** Where a wall behind leaves the camera: above the rider, under awnings. */
+const OVERHEAD = 2.45;
+
+/** Part of the wanted distance to use, 0 to 1: dips quickly, eases back. */
+export function easeRoom(room: number, limit: number, dt: number): number {
+  const rate = limit < room ? 10 : 3;
+  return room + (limit - room) * (1 - Math.exp(-rate * dt));
+}
 
 /** Spring-damped follow camera that conveys speed, cornering and drift. */
 export class ChaseCamera {
@@ -23,6 +33,8 @@ export class ChaseCamera {
   private readonly roll = new Spring(0, 0.28);
   private readonly target = new Vector3();
   private readonly calm: boolean;
+  /** Part of the wanted distance that walls leave, 0 to 1. */
+  private room = 1;
   private portraitFov = 0;
   private time = 0;
 
@@ -41,7 +53,7 @@ export class ChaseCamera {
   orbit(scooter: Scooter, dt: number): void {
     this.time += dt;
     const angle = scooter.object.rotation.y + 2.5 + (this.calm ? 0 : Math.sin(this.time * 0.15) * 0.6);
-    this.place(scooter, angle, 4.4, 1.5, 0.8, 0);
+    this.place(scooter, angle, 4.4, 1.5, 0.8, 0, dt);
     // The chase springs take over from wherever the orbit left off.
     this.yaw.value = angle - Math.PI;
     this.distance.value = 4.4;
@@ -51,6 +63,7 @@ export class ChaseCamera {
   snapBehind(heading: number): void {
     this.yaw.value = heading;
     this.yaw.velocity = 0;
+    this.room = 1;
   }
 
   follow(scooter: Scooter, dt: number): void {
@@ -66,7 +79,7 @@ export class ChaseCamera {
     const roll = this.roll.update(this.calm ? 0 : tilt, dt);
 
     const height = 1.95 + (distance - 4.4) * 0.22;
-    this.place(scooter, yaw + Math.PI, distance, height, 1.05, roll);
+    this.place(scooter, yaw + Math.PI, distance, height, 1.05, roll, dt);
 
     if (!this.calm && scooter.jolt > 0) {
       const shake = scooter.jolt * scooter.jolt * 0.09;
@@ -89,23 +102,30 @@ export class ChaseCamera {
     height: number,
     lookHeight: number,
     roll: number,
+    dt: number,
   ): void {
     const { position } = scooter.object;
     const sin = Math.sin(angle);
     const cos = Math.cos(angle);
-    // Stop short of walls instead of looking at them from the inside.
-    const margin = 0.6;
-    const free =
-      this.clearance(position.x, position.z, sin, cos, distance + margin) -
-      margin;
-    const reach = Math.max(free, 1.4);
+    const free = this.freeRoom(position, angle, distance);
+    let limit = free;
+    for (const side of WHISKERS)
+      limit = Math.min(limit, this.freeRoom(position, angle + side, distance) * 1.25);
+    // Gliding in early keeps the picture calm; the wall itself is absolute.
+    this.room = Math.min(easeRoom(this.room, limit, dt), free);
+    const reach = distance * this.room;
     this.camera.position.set(
       position.x + sin * reach,
-      height,
+      lerp(OVERHEAD, height, this.room),
       position.z + cos * reach,
     );
     this.target.set(position.x - sin * 1.2, lookHeight, position.z - cos * 1.2);
     this.camera.lookAt(this.target);
     this.camera.rotateZ(roll);
+  }
+
+  private freeRoom(from: Vector3, angle: number, distance: number): number {
+    const { x, z } = from;
+    return this.clearance(x, z, Math.sin(angle), Math.cos(angle), distance) / distance;
   }
 }

@@ -29,6 +29,7 @@ import { ChaseCamera, type Clearance } from "./ChaseCamera";
 import type { InputManager } from "./InputManager";
 import { MissionManager } from "./MissionManager";
 import { PhotoCamera } from "./PhotoCamera";
+import { warmUp } from "./Preloader";
 
 const FIXED_STEP = 1 / 120;
 const MAX_FRAME_DELTA = 0.1;
@@ -51,11 +52,13 @@ export interface GameEngineOptions {
   onToast: (text: string, tone: ToastTone) => void;
   onMissionEnd: (result: MissionResult) => void;
   onPhotoMode: (active: boolean) => void;
+  /** The browser took the GPU away (true) or gave it back (false). */
+  onContextLost: (lost: boolean) => void;
 }
 
 /**
  * Owns the renderer, the world and the frame loop. React only constructs it,
- * calls start() and dispose(), and receives throttled stats.
+ * calls prepare(), start() and dispose(), and receives throttled stats.
  * Input and audio are owned (and disposed) by the caller.
  */
 export class GameEngine {
@@ -64,6 +67,7 @@ export class GameEngine {
   private readonly audio: AudioEngine;
   private readonly onStats: GameEngineOptions["onStats"];
   private readonly onPhotoMode: GameEngineOptions["onPhotoMode"];
+  private readonly onContextLost: GameEngineOptions["onContextLost"];
 
   private readonly renderer: WebGLRenderer;
   private readonly scene = new Scene();
@@ -85,12 +89,17 @@ export class GameEngine {
   private readonly resolution = new AdaptiveResolution(() =>
     this.applySize(),
   );
-  private readonly resizeObserver: ResizeObserver;
+  /** Undoes the constructor, newest first, however far it got. */
+  private readonly cleanups: (() => void)[] = [];
 
   private lastSize = { width: 0, height: 0, ratio: 0 };
   private playing = false;
   private photoMode = false;
   private frameId = 0;
+  /** Changes whenever a warm-up under way has become pointless. */
+  private warmUpId = 0;
+  private warmingUp: Promise<void> = Promise.resolve();
+  private contextLost = false;
   private lastTime = -1;
   private accumulator = 0;
   private statsTime = 0;
@@ -110,64 +119,124 @@ export class GameEngine {
     onToast,
     onMissionEnd,
     onPhotoMode,
+    onContextLost,
   }: GameEngineOptions) {
     this.container = container;
     this.input = input;
     this.audio = audio;
     this.onStats = onStats;
     this.onPhotoMode = onPhotoMode;
+    this.onContextLost = onContextLost;
 
-    this.renderer = new WebGLRenderer({
-      antialias: true,
-      powerPreference: "high-performance",
-    });
-    this.renderer.toneMapping = ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.12;
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = PCFShadowMap;
-    const canvas = this.renderer.domElement;
-    canvas.style.display = "block";
-    container.appendChild(canvas);
+    try {
+      this.renderer = new WebGLRenderer({
+        antialias: true,
+        powerPreference: "high-performance",
+      });
+      const { renderer, cleanups } = this;
+      cleanups.push(() => {
+        this.scene.clear();
+        renderer.dispose();
+        renderer.forceContextLoss();
+        renderer.domElement.remove();
+      });
+      renderer.toneMapping = ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.12;
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = PCFShadowMap;
+      const canvas = renderer.domElement;
+      canvas.style.display = "block";
+      container.appendChild(canvas);
+      canvas.addEventListener("webglcontextlost", this.handleContextLost);
+      canvas.addEventListener("webglcontextrestored", this.handleContextRestored);
+      cleanups.push(() => {
+        canvas.removeEventListener("webglcontextlost", this.handleContextLost);
+        canvas.removeEventListener("webglcontextrestored", this.handleContextRestored);
+      });
+      const { scooter, metro, beacon } = this;
+      for (const part of [scooter, metro, beacon]) cleanups.push(() => part.dispose());
 
-    const coarsePointer = window.matchMedia("(pointer: coarse)").matches;
-    this.lighting = new GoldenHour(this.scene, coarsePointer ? 1024 : 2048);
-    const world = new NagpurWorld(this.renderer.capabilities.getMaxAnisotropy());
-    this.world = world;
-    const clearance: Clearance = (x, z, dirX, dirZ, max) =>
-      world.clearance(x, z, dirX, dirZ, max);
-    this.chase = new ChaseCamera(clearance);
-    this.photo = new PhotoCamera(this.chase.camera, canvas, clearance);
-    this.mission = new MissionManager({
-      pickup: world.pickup,
-      dropoff: world.dropoff,
-      onToast,
-      onEnd: (result) => {
-        // Hands off the bars while the result card is up.
-        input.setEnabled(false);
-        onMissionEnd(result);
-      },
-    });
-    this.traffic = new TrafficAI(world);
-    this.cows = new StrayCows(world);
-    this.carts = new SantraCarts(world);
-    this.obstacles = [...this.cows.obstacles, ...this.carts.obstacles];
-    this.scene.add(
-      world.object,
-      this.scooter.object,
-      this.traffic.object,
-      this.cows.object,
-      this.carts.object,
-      this.metro.object,
-      this.beacon.object,
+      const coarsePointer = window.matchMedia("(pointer: coarse)").matches;
+      this.lighting = new GoldenHour(this.scene, coarsePointer ? 1024 : 2048);
+      cleanups.push(() => this.lighting.dispose());
+      const world = new NagpurWorld(renderer.capabilities.getMaxAnisotropy());
+      this.world = world;
+      cleanups.push(() => world.dispose());
+      const clearance: Clearance = (x, z, dirX, dirZ, max) =>
+        world.clearance(x, z, dirX, dirZ, max);
+      this.chase = new ChaseCamera(clearance);
+      this.photo = new PhotoCamera(
+        this.chase.camera,
+        canvas,
+        clearance,
+        (y, z, dirY, dirZ, max) =>
+        world.deckClearance(y, z, dirY, dirZ, max),
+      );
+      cleanups.push(() => this.photo.exit());
+      this.mission = new MissionManager({
+        pickup: world.pickup,
+        dropoff: world.dropoff,
+        onToast,
+        onEnd: (result) => {
+          // Hands off the bars while the result card is up.
+          input.setEnabled(false);
+          onMissionEnd(result);
+        },
+      });
+      this.traffic = new TrafficAI(world);
+      cleanups.push(() => this.traffic.dispose());
+      this.cows = new StrayCows(world);
+      cleanups.push(() => this.cows.dispose());
+      this.carts = new SantraCarts(world);
+      cleanups.push(() => this.carts.dispose());
+      this.obstacles = [...this.cows.obstacles, ...this.carts.obstacles];
+      this.scene.add(
+        world.object,
+        this.scooter.object,
+        this.traffic.object,
+        this.cows.object,
+        this.carts.object,
+        this.metro.object,
+        this.beacon.object,
+      );
+      this.scooter.spawn(world.spawn.x, world.spawn.z, world.spawn.heading);
+
+      const resizeObserver = new ResizeObserver(this.resize);
+      resizeObserver.observe(container);
+      // Catches pixel-ratio changes (browser zoom, moving between monitors).
+      window.addEventListener("resize", this.resize);
+      document.addEventListener("visibilitychange", this.handleVisibility);
+      cleanups.push(() => {
+        resizeObserver.disconnect();
+        window.removeEventListener("resize", this.resize);
+        document.removeEventListener("visibilitychange", this.handleVisibility);
+      });
+      this.resize();
+    } catch (error) {
+      this.dispose();
+      throw error;
+    }
+  }
+
+  /**
+   * Loads everything onto the GPU, then starts drawing. Await it before
+   * letting the player in.
+   */
+  async prepare(): Promise<void> {
+    const id = ++this.warmUpId;
+    const isCancelled = () => id !== this.warmUpId;
+    await this.warmingUp; // An outdated one still has to tidy up.
+    if (isCancelled()) return;
+    this.update(0);
+    this.warmingUp = warmUp(
+      this.renderer,
+      this.scene,
+      this.chase.camera,
+      isCancelled,
     );
-    this.scooter.spawn(world.spawn.x, world.spawn.z, world.spawn.heading);
-
-    this.resizeObserver = new ResizeObserver(this.resize);
-    this.resizeObserver.observe(container);
-    // Catches pixel-ratio changes (browser zoom, moving between monitors).
-    window.addEventListener("resize", this.resize);
-    document.addEventListener("visibilitychange", this.handleVisibility);
-    this.resize();
+    await this.warmingUp;
+    if (isCancelled()) return;
+    this.lastTime = -1;
     this.frameId = requestAnimationFrame(this.frame);
   }
 
@@ -219,33 +288,26 @@ export class GameEngine {
   }
 
   dispose(): void {
+    this.warmUpId++;
     cancelAnimationFrame(this.frameId);
-    this.resizeObserver.disconnect();
-    window.removeEventListener("resize", this.resize);
-    document.removeEventListener("visibilitychange", this.handleVisibility);
     this.input.onHorn = null;
     this.input.onReset = null;
     this.input.onPhoto = null;
-    this.photo.exit();
     this.input.setEnabled(false);
-    this.scooter.dispose();
-    this.traffic.dispose();
-    this.cows.dispose();
-    this.carts.dispose();
-    this.metro.dispose();
-    this.beacon.dispose();
-    this.world.dispose();
-    this.lighting.dispose();
-    this.scene.clear();
-    this.renderer.dispose();
-    this.renderer.forceContextLoss();
-    this.renderer.domElement.remove();
+    while (this.cleanups.length > 0) this.cleanups.pop()?.();
   }
 
   private readonly frame = (time: number): void => {
     this.frameId = requestAnimationFrame(this.frame);
     const elapsed = this.lastTime < 0 ? 0 : (time - this.lastTime) / 1000;
     this.lastTime = time;
+    this.update(elapsed);
+    this.renderer.render(this.scene, this.chase.camera);
+    this.publishStats(elapsed);
+  };
+
+  /** Moves the whole game on by one frame. */
+  private update(elapsed: number): void {
     // A stalled tab must not turn into one giant physics leap.
     const dt = Math.min(Math.max(elapsed, 0), MAX_FRAME_DELTA);
 
@@ -289,9 +351,7 @@ export class GameEngine {
       this.scooter.object.position,
       this.chase.camera.position,
     );
-    this.renderer.render(this.scene, this.chase.camera);
-    this.publishStats(elapsed);
-  };
+  }
 
   /** One fixed physics step, reporting what happened to the mission. */
   private step(controls: Readonly<InputState>): void {
@@ -376,11 +436,16 @@ export class GameEngine {
   private applySize(): void {
     const width = Math.max(this.container.clientWidth, 1);
     const height = Math.max(this.container.clientHeight, 1);
-    this.renderer.setPixelRatio(
+    const { style } = this.renderer.domElement;
+    style.width = `${width}px`;
+    style.height = `${height}px`;
+    // One call, as setPixelRatio and setSize would each allocate a new buffer.
+    this.renderer.setDrawingBufferSize(
+      width,
+      height,
       Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO) *
         this.resolution.scale,
     );
-    this.renderer.setSize(width, height);
     this.chase.resize(width / height);
   }
 
@@ -390,7 +455,27 @@ export class GameEngine {
       this.audio.suspend();
     } else {
       this.lastTime = -1;
-      this.audio.resume();
+      if (!this.contextLost) this.audio.resume();
     }
+  };
+
+  /** Freezes the game, delivery clock included, until the GPU is back. */
+  private readonly handleContextLost = (): void => {
+    this.contextLost = true;
+    this.warmUpId++;
+    cancelAnimationFrame(this.frameId);
+    this.input.reset();
+    this.audio.suspend();
+    this.onContextLost(true);
+  };
+
+  /** three.js has already reset itself; everything needs uploading again. */
+  private readonly handleContextRestored = (): void => {
+    this.contextLost = false;
+    void this.prepare().then(() => {
+      if (this.contextLost || this.cleanups.length === 0) return;
+      if (!document.hidden) this.audio.resume();
+      this.onContextLost(false);
+    });
   };
 }

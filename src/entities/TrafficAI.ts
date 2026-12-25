@@ -112,6 +112,16 @@ export class TrafficAI {
   private readonly hazards: Hazard[][];
   private readonly report: TrafficReport = { impact: 0, passes: 0 };
   private time = 0;
+  /** Reused for every other vehicle, 120 times a second. */
+  private readonly neighbour: Hazard = {
+    d: 0,
+    lateral: 0,
+    speed: 0,
+    halfWidth: 0,
+    halfLength: 0,
+  };
+  /** Line and top speed the vehicle being driven has settled on so far. */
+  private readonly plan = { target: 0, limit: 0 };
 
   private readonly matrix = new Matrix4();
   private readonly wheelMatrix = new Matrix4();
@@ -350,7 +360,8 @@ export class TrafficAI {
     v.stunned = Math.max(v.stunned - dt, 0);
     v.wobble = approach(v.wobble, 0, dt * 0.6);
 
-    let target =
+    const { plan, neighbour } = this;
+    plan.target =
       v.giveWay > 0
         ? GIVE_WAY_SHIFT
         : Math.sin(this.time * 0.4 + v.phase) * 0.18;
@@ -358,48 +369,24 @@ export class TrafficAI {
     const bend = Math.abs(
       angleBetween(route.at(v.d).heading, route.at(v.d + 7).heading),
     );
-    let limit = v.stunned > 0 ? 0 : v.cruise * (1 - 0.45 * Math.min(bend, 1));
-
-    const consider = (hazard: Hazard, mayOvertake: boolean) => {
-      const half = route.length / 2;
-      const ahead =
-        MathUtils.euclideanModulo(hazard.d - v.d + half, route.length) - half;
-      if (ahead < -4 || ahead > LOOK_AHEAD) return;
-      const clearance = v.model.halfWidth + hazard.halfWidth + 0.25;
-      if (mayOvertake && Math.abs(hazard.lateral - target) < clearance) {
-        // Pass on the right; dodge left only for oncoming riders or no room.
-        const right = hazard.lateral - clearance;
-        const left = hazard.lateral + clearance;
-        const leftFirst = hazard.speed < -1 && left <= MAX_LEFT;
-        if (!leftFirst && right >= -MAX_RIGHT) target = right;
-        else if (left <= MAX_LEFT) target = left;
-      }
-      if (ahead > 0 && Math.abs(hazard.lateral - v.lateral) < clearance - 0.15) {
-        const gap = ahead - v.model.halfLength - hazard.halfLength - 1.2;
-        limit = Math.min(limit, Math.max(hazard.speed, 0) + Math.max(gap, 0) * 1.3);
-      }
-    };
+    plan.limit = v.stunned > 0 ? 0 : v.cruise * (1 - 0.45 * Math.min(bend, 1));
 
     for (const other of this.vehicles) {
       if (other === v || other.route !== v.route) continue;
-      consider(
-        {
-          d: other.d,
-          lateral: other.lateral,
-          speed: other.speed,
-          halfWidth: other.model.halfWidth,
-          halfLength: other.model.halfLength,
-        },
-        v.kind === "bike" || other.stunned > 0,
-      );
+      neighbour.d = other.d;
+      neighbour.lateral = other.lateral;
+      neighbour.speed = other.speed;
+      neighbour.halfWidth = other.model.halfWidth;
+      neighbour.halfLength = other.model.halfLength;
+      this.consider(v, neighbour, v.kind === "bike" || other.stunned > 0);
     }
     // Follow a moving player patiently; go around a parked one.
-    this.hazards[v.route].forEach((hazard) =>
-      consider(hazard, v.kind === "bike" || hazard.speed < 1.5),
-    );
+    for (const hazard of this.hazards[v.route])
+      this.consider(v, hazard, v.kind === "bike" || hazard.speed < 1.5);
 
+    const { limit } = plan;
     v.speed = approach(v.speed, limit, dt * (limit < v.speed ? 14 : 3.2));
-    target = clamp(target, -MAX_RIGHT, MAX_LEFT);
+    const target = clamp(plan.target, -MAX_RIGHT, MAX_LEFT);
     // Vehicles need some forward roll to change line.
     const agility = 1.9 * clamp(v.speed / 3, 0.25, 1);
     const before = v.lateral;
@@ -415,6 +402,32 @@ export class TrafficAI {
     v.collider.x = x;
     v.collider.z = z;
     v.collider.yaw = heading;
+  }
+
+  /** Adjusts the plan for one obstacle in the same lane. */
+  private consider(v: Vehicle, hazard: Hazard, mayOvertake: boolean): void {
+    const { plan } = this;
+    const { length } = this.routes[v.route];
+    const half = length / 2;
+    const ahead =
+      MathUtils.euclideanModulo(hazard.d - v.d + half, length) - half;
+    if (ahead < -4 || ahead > LOOK_AHEAD) return;
+    const clearance = v.model.halfWidth + hazard.halfWidth + 0.25;
+    if (mayOvertake && Math.abs(hazard.lateral - plan.target) < clearance) {
+      // Pass on the right; dodge left only for oncoming riders or no room.
+      const right = hazard.lateral - clearance;
+      const left = hazard.lateral + clearance;
+      const leftFirst = hazard.speed < -1 && left <= MAX_LEFT;
+      if (!leftFirst && right >= -MAX_RIGHT) plan.target = right;
+      else if (left <= MAX_LEFT) plan.target = left;
+    }
+    if (ahead > 0 && Math.abs(hazard.lateral - v.lateral) < clearance - 0.15) {
+      const gap = ahead - v.model.halfLength - hazard.halfLength - 1.2;
+      plan.limit = Math.min(
+        plan.limit,
+        Math.max(hazard.speed, 0) + Math.max(gap, 0) * 1.3,
+      );
+    }
   }
 
   private collide(v: Vehicle, scooter: Scooter): number {

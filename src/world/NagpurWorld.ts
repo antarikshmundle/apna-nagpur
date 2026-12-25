@@ -33,6 +33,7 @@ import type {
 } from "@/types";
 import { BuildingKit } from "./buildings";
 import { buildCivilLines } from "./civilLines";
+import { METRO_Z } from "./cityPlan";
 import { castToTallBoxes, findContact } from "./collision";
 import {
   addCopies,
@@ -63,6 +64,10 @@ const TILE = 100;
 /** Beyond this the haze has swallowed everything, even at a screen corner. */
 const VIEW_DISTANCE = 300;
 const MAX_TREES = 330;
+/** Air kept between a camera and the walls, so none shows from inside. */
+const CAMERA_MARGIN = 0.5;
+/** Metro deck, train and wire in cross-section: x is up, z is north. */
+const DECK: BoxCollider = { x: 11.5, z: METRO_Z, halfX: 3.7, halfZ: 5, yaw: 0 };
 
 /**
  * The playable city: four districts joined by a network of streets. See
@@ -83,6 +88,8 @@ export class NagpurWorld {
   readonly signs: SignageGenerator;
   private readonly lake: Lake;
   private readonly tallBoxes: BoxCollider[];
+  /** The same, grown by the margin that cameras keep. */
+  private readonly cameraBoxes: BoxCollider[];
   /** Scenery that can be skipped once it is lost in the haze. */
   private readonly distant: { object: Object3D; sphere: Sphere }[] = [];
 
@@ -123,7 +130,16 @@ export class NagpurWorld {
     this.addLamps(ctx);
     ctx.city.build(this.object, true, TILE);
     ctx.flat.build(this.object, false, TILE);
+    // Every sign has a backing board, which already throws its shadow.
+    for (const child of this.object.children)
+      if (child instanceof Mesh && child.material === this.signs.material)
+        child.castShadow = false;
     this.tallBoxes = this.colliders.filter((c) => c.tall).flatMap(toBoxes);
+    this.cameraBoxes = this.tallBoxes.map((box) => ({
+      ...box,
+      halfX: box.halfX + CAMERA_MARGIN,
+      halfZ: box.halfZ + CAMERA_MARGIN,
+    }));
     this.collectDistant();
     // Nothing in here moves by itself, so skip the per-frame matrix pass.
     this.object.updateMatrixWorld(true);
@@ -161,7 +177,7 @@ export class NagpurWorld {
     return this.tallBoxes.some((c) => findContact(x, z, 0.12, c));
   }
 
-  /** Free distance for the chase camera before it would enter a building. */
+  /** Free distance for a camera before it would come too close to a wall. */
   clearance(
     x: number,
     z: number,
@@ -169,7 +185,18 @@ export class NagpurWorld {
     dirZ: number,
     maxDistance: number,
   ): number {
-    return castToTallBoxes(this.tallBoxes, x, z, dirX, dirZ, maxDistance);
+    return castToTallBoxes(this.cameraBoxes, x, z, dirX, dirZ, maxDistance);
+  }
+
+  /** The same towards the metro line overhead, which runs along X. */
+  deckClearance(
+    y: number,
+    z: number,
+    dirY: number,
+    dirZ: number,
+    maxDistance: number,
+  ): number {
+    return castToTallBoxes([DECK], y, z, dirY, dirZ, maxDistance);
   }
 
   dispose(): void {
@@ -322,11 +349,7 @@ export class NagpurWorld {
     addCopies(ctx, trunk, trunks);
 
     const foliage = new MeshLambertMaterial({ flatShading: true });
-    const crown = new MeshBatcher()
-      .add(foliage, new IcosahedronGeometry(1.7, 1), [0, 3.7, 0], [0, 0, 0], [1, 0.8, 1])
-      .add(foliage, new IcosahedronGeometry(1.15, 1), [1, 3.2, 0.5], [0, 1, 0], [1, 0.8, 1])
-      .add(foliage, new IcosahedronGeometry(1.2, 1), [-0.8, 3.4, -0.7], [0, 2, 0], [1, 0.85, 1])
-      .merge();
+    const crown = createCrown(foliage);
     addInstances(this.object, crown, foliage, placed);
     for (const { x, z, scale } of placed)
       colliders.push({ x, z, radius: 0.25 * scale });
@@ -389,6 +412,53 @@ export class NagpurWorld {
 }
 
 const IDENTITY = new Matrix4();
+
+/** Three overlapping clumps of leaves: centre, radius, height, turn. */
+const CLUMPS = [
+  { at: [0, 3.7, 0], radius: 1.7, squash: 0.8, turn: 0 },
+  { at: [1, 3.2, 0.5], radius: 1.15, squash: 0.8, turn: 1 },
+  { at: [-0.8, 3.4, -0.7], radius: 1.2, squash: 0.85, turn: 2 },
+] as const;
+
+/** Tree crown without the faces buried where its clumps overlap. */
+function createCrown(material: MeshLambertMaterial): BufferGeometry {
+  const batch = new MeshBatcher();
+  for (const { at, radius, squash, turn } of CLUMPS)
+    batch.add(
+      material,
+      new IcosahedronGeometry(radius, 1),
+      at,
+      [0, turn, 0],
+      [1, squash, 1],
+    );
+  const crown = batch.merge();
+  const corner = new Vector3();
+  const position = crown.getAttribute("position");
+  // The facets of a detail-1 icosahedron dip to 0.93 of its radius, so a
+  // face with all corners inside this ellipsoid can never be seen.
+  const isBuried = (first: number, clump: (typeof CLUMPS)[number]) => {
+    const [x, y, z] = clump.at;
+    const radius = clump.radius * 0.93;
+    return [0, 1, 2].every((i) => {
+      corner.fromBufferAttribute(position, first + i);
+      return (
+        Math.hypot(corner.x - x, (corner.y - y) / clump.squash, corner.z - z) <
+        radius
+      );
+    });
+  };
+  const visible: number[] = [];
+  const perClump = position.count / CLUMPS.length;
+  for (let i = 0; i < position.count; i += 3) {
+    const own = CLUMPS[Math.floor(i / perClump)];
+    if (!CLUMPS.some((clump) => clump !== own && isBuried(i, clump)))
+      visible.push(i, i + 1, i + 2);
+  }
+  crown.setIndex(visible);
+  const compact = crown.toNonIndexed();
+  crown.dispose();
+  return compact;
+}
 
 /** Sight lines only need rough shapes: a circle becomes a star of squares. */
 function toBoxes(collider: Collider): BoxCollider[] {

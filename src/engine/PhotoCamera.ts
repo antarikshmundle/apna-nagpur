@@ -1,8 +1,19 @@
 import type { PerspectiveCamera } from "three";
 import type { Scooter } from "@/entities/Scooter";
-import type { Clearance } from "./ChaseCamera";
+import { easeRoom, type Clearance } from "./ChaseCamera";
 import { clamp } from "./math";
 
+/** Free distance up to the metro line along a direction in the YZ plane. */
+export type DeckClearance = (
+  y: number,
+  z: number,
+  dirY: number,
+  dirZ: number,
+  maxDistance: number,
+) => number;
+
+/** The orbit turns around the rider's chest. */
+const PIVOT_HEIGHT = 0.9;
 const MIN_DISTANCE = 2.2;
 const MAX_DISTANCE = 16;
 const MIN_PITCH = 0.04;
@@ -24,12 +35,16 @@ export class PhotoCamera {
   private targetYaw = 0;
   private targetPitch = 0.25;
   private targetDistance = 5;
+  /** Parts of the wanted distance that the metro line and walls leave. */
+  private deckRoom = 1;
+  private wallRoom = 1;
   private idle = 0;
 
   constructor(
     private readonly camera: PerspectiveCamera,
     private readonly surface: HTMLElement,
     private readonly clearance: Clearance,
+    private readonly deckClearance: DeckClearance,
   ) {
     this.calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   }
@@ -38,7 +53,7 @@ export class PhotoCamera {
   enter(scooter: Scooter): void {
     const { position } = scooter.object;
     const dx = this.camera.position.x - position.x;
-    const dy = this.camera.position.y - position.y - 0.9;
+    const dy = this.camera.position.y - position.y - PIVOT_HEIGHT;
     const dz = this.camera.position.z - position.z;
     const flat = Math.hypot(dx, dz);
     this.yaw = this.targetYaw = Math.atan2(dx, dz);
@@ -48,6 +63,7 @@ export class PhotoCamera {
       MIN_DISTANCE,
       MAX_DISTANCE,
     );
+    this.deckRoom = this.wallRoom = 1;
     this.idle = DRIFT_DELAY;
     const { surface } = this;
     surface.addEventListener("pointerdown", this.handleDown);
@@ -79,16 +95,27 @@ export class PhotoCamera {
     const { x, y, z } = scooter.object.position;
     const sin = Math.sin(this.yaw);
     const cos = Math.cos(this.yaw);
-    const wanted = Math.cos(this.pitch) * this.distance;
-    const margin = 0.5;
-    const free = this.clearance(x, z, sin, cos, wanted + margin) - margin;
-    const reach = Math.max(Math.min(wanted, free), 1.2);
+    const rise = Math.sin(this.pitch);
+    const flat = Math.cos(this.pitch);
+    const pivot = y + PIVOT_HEIGHT;
+    // Geometry limits at once, and lets go gently.
+    const underDeck =
+      this.deckClearance(pivot, z, rise, cos * flat, this.distance) /
+      this.distance;
+    this.deckRoom = Math.min(easeRoom(this.deckRoom, underDeck, dt), underDeck);
+    const radius = this.distance * this.deckRoom;
+    const wanted = flat * radius;
+    const free = this.clearance(x, z, sin, cos, wanted) / wanted;
+    this.wallRoom = Math.min(easeRoom(this.wallRoom, free, dt), free);
+    const reach = wanted * this.wallRoom;
+    // With a wall in the way, look down on the rider instead of through them.
+    const above = Math.sqrt(Math.max(MIN_DISTANCE ** 2 - reach ** 2, 0));
     this.camera.position.set(
       x + sin * reach,
-      y + 0.9 + Math.sin(this.pitch) * this.distance,
+      pivot + Math.max(rise * radius, above),
       z + cos * reach,
     );
-    this.camera.lookAt(x, y + 0.9, z);
+    this.camera.lookAt(x, pivot, z);
   }
 
   private readonly handleDown = (event: PointerEvent): void => {

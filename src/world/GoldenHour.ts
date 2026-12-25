@@ -17,22 +17,20 @@ import {
 } from "three";
 import { createCanvasTexture } from "@/engine/canvasTexture";
 import { disposeObject3D } from "@/engine/dispose";
+import { HAZE, SKY_MIDDLE, SKY_ZENITH, SUN_DIRECTION } from "./atmosphere";
 
-const HAZE = 0xe9b27c;
 const SHADOW_EXTENT = 38;
 const SUN_DISTANCE = 90;
 const SKY_RADIUS = 480;
 
 /**
  * Nagpur at about 5 PM: low sun in the south-west, warm dust haze.
- * With +Z as north, west is +X.
  */
 export class GoldenHour {
   readonly object = new Group();
 
   private readonly sun = new DirectionalLight(0xffc27d, 3.6);
   private readonly sky = new Group();
-  private readonly sunDirection = new Vector3(60, 33, -24).normalize();
   // Fixed light-space axes, used to move the shadow map in whole texels.
   private readonly lightRight = new Vector3();
   private readonly lightUp = new Vector3();
@@ -41,9 +39,9 @@ export class GoldenHour {
   constructor(scene: Scene, shadowMapSize: number) {
     this.texelSize = (SHADOW_EXTENT * 2) / shadowMapSize;
     this.lightRight
-      .crossVectors(new Vector3(0, 1, 0), this.sunDirection)
+      .crossVectors(new Vector3(0, 1, 0), SUN_DIRECTION)
       .normalize();
-    this.lightUp.crossVectors(this.sunDirection, this.lightRight);
+    this.lightUp.crossVectors(SUN_DIRECTION, this.lightRight);
 
     scene.fog = new Fog(HAZE, 30, 250);
 
@@ -83,7 +81,7 @@ export class GoldenHour {
       .addScaledVector(lightUp, snap(up, texelSize) - up);
     sun.position
       .copy(sun.target.position)
-      .addScaledVector(this.sunDirection, SUN_DISTANCE);
+      .addScaledVector(SUN_DIRECTION, SUN_DISTANCE);
   }
 
   dispose(): void {
@@ -94,8 +92,8 @@ export class GoldenHour {
   private createDome(): Mesh {
     const geometry = new SphereGeometry(SKY_RADIUS, 32, 24);
     const haze = new Color(HAZE);
-    const middle = new Color(0xd9b99a);
-    const zenith = new Color(0x6f95bd);
+    const middle = new Color(SKY_MIDDLE);
+    const zenith = new Color(SKY_ZENITH);
     const color = new Color();
     const position = geometry.getAttribute("position");
     const colors: number[] = [];
@@ -136,7 +134,7 @@ export class GoldenHour {
         fog: false,
       }),
     );
-    disc.position.copy(this.sunDirection).multiplyScalar(SKY_RADIUS * 0.9);
+    disc.position.copy(SUN_DIRECTION).multiplyScalar(SKY_RADIUS * 0.9);
     disc.scale.setScalar(230);
     disc.renderOrder = -1;
     return disc;

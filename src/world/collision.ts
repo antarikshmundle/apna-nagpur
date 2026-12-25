@@ -1,0 +1,95 @@
+import type { Scooter } from "@/entities/Scooter";
+import type { BoxCollider, Collider } from "@/types";
+
+/** Scratch result, reused so collision checks never allocate. */
+const local = { x: 0, z: 0 };
+
+/** Converts a world point into a box's own axes. */
+export function toLocal(box: BoxCollider, x: number, z: number) {
+  const sin = Math.sin(box.yaw);
+  const cos = Math.cos(box.yaw);
+  const dx = x - box.x;
+  const dz = z - box.z;
+  local.x = dx * cos - dz * sin;
+  local.z = dx * sin + dz * cos;
+  return local;
+}
+
+/** Pushes the scooter out of every obstacle it overlaps. */
+export function collideScooter(
+  scooter: Scooter,
+  colliders: readonly Collider[],
+): void {
+  const { position, radius } = scooter;
+  for (const collider of colliders) {
+    const dx = position.x - collider.x;
+    const dz = position.z - collider.z;
+    if ("radius" in collider) {
+      const reach = collider.radius + radius;
+      const distanceSq = dx * dx + dz * dz;
+      if (distanceSq >= reach * reach || distanceSq === 0) continue;
+      const distance = Math.sqrt(distanceSq);
+      scooter.resolveContact(dx / distance, dz / distance, reach - distance);
+      continue;
+    }
+
+    const { halfX, halfZ, yaw } = collider;
+    // Cheap reject before any trigonometry.
+    const broad = halfX + halfZ + radius;
+    if (Math.abs(dx) > broad || Math.abs(dz) > broad) continue;
+
+    const { x: lx, z: lz } = toLocal(collider, position.x, position.z);
+    const gapX = lx - Math.min(Math.max(lx, -halfX), halfX);
+    const gapZ = lz - Math.min(Math.max(lz, -halfZ), halfZ);
+    let nx = 0;
+    let nz = 0;
+    let depth: number;
+    if (gapX === 0 && gapZ === 0) {
+      // Centre is inside the box: leave through the nearest face.
+      const toX = halfX - Math.abs(lx);
+      const toZ = halfZ - Math.abs(lz);
+      if (toX < toZ) nx = lx < 0 ? -1 : 1;
+      else nz = lz < 0 ? -1 : 1;
+      depth = Math.min(toX, toZ) + radius;
+    } else {
+      const gap = Math.hypot(gapX, gapZ);
+      if (gap >= radius) continue;
+      nx = gapX / gap;
+      nz = gapZ / gap;
+      depth = radius - gap;
+    }
+    const sin = Math.sin(yaw);
+    const cos = Math.cos(yaw);
+    scooter.resolveContact(nx * cos + nz * sin, nz * cos - nx * sin, depth);
+  }
+}
+
+/** Distance along a unit ray to the first tall box, or `maxDistance`. */
+export function castToTallBoxes(
+  boxes: readonly BoxCollider[],
+  x: number,
+  z: number,
+  dirX: number,
+  dirZ: number,
+  maxDistance: number,
+): number {
+  let nearest = maxDistance;
+  for (const box of boxes) {
+    const reach = box.halfX + box.halfZ + maxDistance;
+    if (Math.abs(x - box.x) > reach || Math.abs(z - box.z) > reach) continue;
+    const { x: ox, z: oz } = toLocal(box, x, z);
+    const sin = Math.sin(box.yaw);
+    const cos = Math.cos(box.yaw);
+    const dx = dirX * cos - dirZ * sin;
+    const dz = dirX * sin + dirZ * cos;
+    // Slab test; dividing by zero gives infinities, which compare correctly.
+    const ax = (-box.halfX - ox) / dx;
+    const bx = (box.halfX - ox) / dx;
+    const az = (-box.halfZ - oz) / dz;
+    const bz = (box.halfZ - oz) / dz;
+    const enter = Math.max(Math.min(ax, bx), Math.min(az, bz));
+    const exit = Math.min(Math.max(ax, bx), Math.max(az, bz));
+    if (enter <= exit && enter > 0 && enter < nearest) nearest = enter;
+  }
+  return nearest;
+}

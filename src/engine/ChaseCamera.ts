@@ -2,6 +2,15 @@ import { PerspectiveCamera, Vector3 } from "three";
 import type { Scooter } from "@/entities/Scooter";
 import { clamp, lerp, Spring } from "./math";
 
+/** Free distance from a point along a horizontal direction. */
+type Clearance = (
+  x: number,
+  z: number,
+  dirX: number,
+  dirZ: number,
+  maxDistance: number,
+) => number;
+
 const BASE_FOV = 58;
 
 /** Spring-damped follow camera that conveys speed, cornering and drift. */
@@ -17,7 +26,7 @@ export class ChaseCamera {
   private portraitFov = 0;
   private time = 0;
 
-  constructor() {
+  constructor(private readonly clearance: Clearance) {
     this.calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   }
 
@@ -78,10 +87,16 @@ export class ChaseCamera {
     const { position } = scooter.object;
     const sin = Math.sin(angle);
     const cos = Math.cos(angle);
+    // Stop short of walls instead of looking at them from the inside.
+    const margin = 0.6;
+    const free =
+      this.clearance(position.x, position.z, sin, cos, distance + margin) -
+      margin;
+    const reach = Math.max(free, 1.4);
     this.camera.position.set(
-      position.x + sin * distance,
+      position.x + sin * reach,
       height,
-      position.z + cos * distance,
+      position.z + cos * reach,
     );
     this.target.set(position.x - sin * 1.2, lookHeight, position.z - cos * 1.2);
     this.camera.lookAt(this.target);

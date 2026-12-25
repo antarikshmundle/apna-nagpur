@@ -1,5 +1,5 @@
 import { Volume2, VolumeX } from "lucide-react";
-import { useImperativeHandle, useRef, type Ref } from "react";
+import { useEffect, useImperativeHandle, useRef, type Ref } from "react";
 import type { HudStats, InputAction } from "@/types";
 import { TouchControls } from "./TouchControls";
 
@@ -14,6 +14,8 @@ interface HudProps {
   onTouch: (action: InputAction, pressed: boolean) => void;
 }
 
+const ZONE_FADE_MS = 200;
+
 const CONTROLS = [
   ["W A S D / Arrows", "Ride"],
   ["Shift", "Drift"],
@@ -23,18 +25,34 @@ const CONTROLS = [
 export function HUD({ ref, muted, onToggleMute, onTouch }: HudProps) {
   const speedRef = useRef<HTMLSpanElement>(null);
   const fpsRef = useRef<HTMLSpanElement>(null);
+  const zoneRef = useRef<HTMLParagraphElement>(null);
+  const zoneName = useRef<string | null>(null);
+  const zoneTimer = useRef<number | undefined>(undefined);
+
+  useEffect(() => () => window.clearTimeout(zoneTimer.current), []);
 
   // Live numbers go straight to the DOM, so stats never re-render React.
   useImperativeHandle(
     ref,
     () => ({
-      update({ speedKmh, fps, drifting }) {
+      update({ speedKmh, fps, drifting, zone }) {
         if (speedRef.current) {
           speedRef.current.textContent = String(Math.round(speedKmh));
           speedRef.current.style.color = drifting ? "var(--color-santra)" : "";
         }
         if (fpsRef.current)
           fpsRef.current.textContent = String(Math.round(fps));
+        const badge = zoneRef.current;
+        if (badge && zone !== zoneName.current) {
+          // Fade out, swap the name, fade back in.
+          zoneName.current = zone;
+          badge.style.opacity = "0";
+          window.clearTimeout(zoneTimer.current);
+          zoneTimer.current = window.setTimeout(() => {
+            badge.textContent = zone;
+            badge.style.opacity = "1";
+          }, ZONE_FADE_MS);
+        }
       },
     }),
     [],
@@ -52,6 +70,13 @@ export function HUD({ ref, muted, onToggleMute, onTouch }: HudProps) {
           </span>
           <span className="text-base font-semibold text-white/80">km/h</span>
         </div>
+
+        <p
+          ref={zoneRef}
+          role="status"
+          style={{ opacity: 0, transitionDuration: `${ZONE_FADE_MS}ms` }}
+          className="absolute top-4 left-1/2 flex h-11 -translate-x-1/2 items-center rounded-lg bg-santra px-4 text-base font-extrabold whitespace-nowrap text-night transition-opacity max-md:top-24 max-md:left-4 max-md:h-9 max-md:translate-x-0 max-md:px-3 max-md:text-sm"
+        />
 
         <div className="absolute top-4 right-4 flex items-center gap-2">
           <p className="flex h-11 items-center gap-1 rounded-lg bg-night/75 px-3 text-sm font-semibold tabular-nums">

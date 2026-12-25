@@ -5,9 +5,12 @@ import {
   WebGLRenderer,
 } from "three";
 import { Scooter } from "@/entities/Scooter";
-import type { HudStats } from "@/types";
+import type { HudStats, Speedbreaker } from "@/types";
 import { GoldenHour } from "@/world/GoldenHour";
-import { TestGround } from "@/world/TestGround";
+import { collideScooter, toLocal } from "@/world/collision";
+import { NagpurWorld } from "@/world/NagpurWorld";
+import { SignageGenerator } from "@/world/SignageGenerator";
+import { AdaptiveResolution } from "./AdaptiveResolution";
 import type { AudioEngine } from "./AudioEngine";
 import { ChaseCamera } from "./ChaseCamera";
 import type { InputManager } from "./InputManager";
@@ -37,12 +40,18 @@ export class GameEngine {
 
   private readonly renderer: WebGLRenderer;
   private readonly scene = new Scene();
-  private readonly chase = new ChaseCamera();
+  private readonly chase: ChaseCamera;
   private readonly lighting: GoldenHour;
-  private readonly ground: TestGround;
+  private readonly world: NagpurWorld;
+  /** Speedbreaker under the scooter, so each crossing bumps once. */
+  private activeBreaker: Speedbreaker | null = null;
   private readonly scooter = new Scooter();
+  private readonly resolution = new AdaptiveResolution(() =>
+    this.applySize(),
+  );
   private readonly resizeObserver: ResizeObserver;
 
+  private lastSize = { width: 0, height: 0, ratio: 0 };
   private playing = false;
   private frameId = 0;
   private lastTime = -1;
@@ -50,6 +59,11 @@ export class GameEngine {
   private statsTime = 0;
   private statsFrames = 0;
   private fps = 60;
+
+  /** Await before constructing: signboards are painted with web fonts. */
+  static preload(): Promise<void> {
+    return SignageGenerator.loadFonts();
+  }
 
   constructor({ container, input, audio, onStats }: GameEngineOptions) {
     this.container = container;
@@ -71,11 +85,13 @@ export class GameEngine {
 
     const coarsePointer = window.matchMedia("(pointer: coarse)").matches;
     this.lighting = new GoldenHour(this.scene, coarsePointer ? 1024 : 2048);
-    this.ground = new TestGround(this.renderer.capabilities.getMaxAnisotropy());
-    this.scene.add(this.ground.object, this.scooter.object);
-
-    // Left-hand traffic: wait in the left lane, facing the Zero Mile.
-    this.scooter.spawn(2.6, -26, 0);
+    const world = new NagpurWorld(this.renderer.capabilities.getMaxAnisotropy());
+    this.world = world;
+    this.chase = new ChaseCamera((x, z, dirX, dirZ, max) =>
+      world.clearance(x, z, dirX, dirZ, max),
+    );
+    this.scene.add(world.object, this.scooter.object);
+    this.scooter.spawn(world.spawn.x, world.spawn.z, world.spawn.heading);
 
     this.resizeObserver = new ResizeObserver(this.resize);
     this.resizeObserver.observe(container);
@@ -101,7 +117,7 @@ export class GameEngine {
     this.input.onHorn = null;
     this.input.setEnabled(false);
     this.scooter.dispose();
-    this.ground.dispose();
+    this.world.dispose();
     this.lighting.dispose();
     this.scene.clear();
     this.renderer.dispose();
@@ -119,12 +135,19 @@ export class GameEngine {
     this.accumulator += dt;
     while (this.accumulator >= FIXED_STEP) {
       this.scooter.step(FIXED_STEP, this.input.state);
-      this.resolveCollisions();
+      collideScooter(this.scooter, this.world.colliders);
+      this.checkSpeedbreakers();
       this.accumulator -= FIXED_STEP;
     }
+    this.scooter.surfaceHeight = this.world.surfaceHeight(
+      this.scooter.position.x,
+      this.scooter.position.z,
+    );
+    this.world.update(dt);
     this.scooter.render(this.accumulator / FIXED_STEP, dt);
 
     if (this.playing) {
+      this.resolution.sample(elapsed);
       this.chase.follow(this.scooter, dt);
       this.audio.update(this.scooter.speedRatio, this.input.state.throttle);
     } else {
@@ -138,27 +161,19 @@ export class GameEngine {
     this.publishStats(elapsed);
   };
 
-  private resolveCollisions(): void {
-    const { scooter, ground } = this;
-    const { position } = scooter;
-    for (const { x, z, radius } of ground.colliders) {
-      const dx = position.x - x;
-      const dz = position.z - z;
-      const reach = radius + scooter.radius;
-      const distanceSq = dx * dx + dz * dz;
-      if (distanceSq >= reach * reach || distanceSq === 0) continue;
-      const distance = Math.sqrt(distanceSq);
-      scooter.resolveContact(
-        dx / distance,
-        dz / distance,
-        reach - distance,
-      );
-    }
-    const { bounds } = ground;
-    const overX = Math.abs(position.x) - bounds;
-    if (overX > 0) scooter.resolveContact(-Math.sign(position.x), 0, overX);
-    const overZ = Math.abs(position.z) - bounds;
-    if (overZ > 0) scooter.resolveContact(0, -Math.sign(position.z), overZ);
+  private checkSpeedbreakers(): void {
+    const { scooter, world } = this;
+    const { x, z } = scooter.position;
+    const breaker =
+      world.speedbreakers.find((candidate) => {
+        const { halfX, halfZ } = candidate;
+        const { x: across, z: along } = toLocal(candidate, x, z);
+        return Math.abs(across) < halfX && Math.abs(along) < halfZ;
+      }) ?? null;
+    // Crawling over is smooth; the faster the crossing, the harder the kick.
+    if (breaker && breaker !== this.activeBreaker && scooter.speed > 3)
+      scooter.triggerBump(Math.min(scooter.speed / 11, 1.5));
+    this.activeBreaker = breaker;
   }
 
   private publishStats(elapsed: number): void {
@@ -169,22 +184,44 @@ export class GameEngine {
     this.fps += (measured - this.fps) * 0.25;
     this.statsTime = 0;
     this.statsFrames = 0;
+    const { x, z } = this.scooter.position;
     this.onStats({
       speedKmh: this.scooter.speedKmh,
       fps: this.fps,
       drifting: this.scooter.drift > 0.5,
+      zone: this.world.zoneAt(x, z),
     });
   }
 
   private readonly resize = (): void => {
+    const { clientWidth, clientHeight } = this.container;
+    const { width, height, ratio } = this.lastSize;
+    // The observer and the window both report the same resize.
+    if (
+      width === clientWidth &&
+      height === clientHeight &&
+      ratio === window.devicePixelRatio
+    )
+      return;
+    this.lastSize = {
+      width: clientWidth,
+      height: clientHeight,
+      ratio: window.devicePixelRatio,
+    };
+    this.resolution.reset();
+    this.applySize();
+  };
+
+  private applySize(): void {
     const width = Math.max(this.container.clientWidth, 1);
     const height = Math.max(this.container.clientHeight, 1);
     this.renderer.setPixelRatio(
-      Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO),
+      Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO) *
+        this.resolution.scale,
     );
     this.renderer.setSize(width, height);
     this.chase.resize(width / height);
-  };
+  }
 
   private readonly handleVisibility = (): void => {
     if (document.hidden) {

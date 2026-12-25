@@ -1,4 +1,5 @@
-const MASTER_VOLUME = 0.7;
+const MASTER_VOLUME = 0.85;
+const HORN_LEVEL = 0.6;
 const BEEP_LENGTH = 0.12;
 const BEEP_GAP = 0.07;
 
@@ -35,6 +36,10 @@ export class AudioEngine {
       this.hum = this.createHum(this.ctx, this.master);
     }
     this.resume();
+    // Browsers may refuse or later interrupt audio (calls, autoplay rules);
+    // any further tap or key press brings it back.
+    window.addEventListener("pointerdown", this.resume);
+    window.addEventListener("keydown", this.resume);
   }
 
   /** @param speedRatio 0..1 of top speed. @param throttle 0..1. */
@@ -43,17 +48,17 @@ export class AudioEngine {
     if (!ctx || !hum || ctx.state !== "running") return;
     const now = ctx.currentTime;
     const speed = Math.min(Math.max(speedRatio, 0), 1);
-    const pitch = 46 + 92 * Math.pow(speed, 0.8) + 9 * throttle;
+    const pitch = 58 + 112 * Math.pow(speed, 0.8) + 10 * throttle;
     hum.body.frequency.setTargetAtTime(pitch, now, 0.08);
     hum.sub.frequency.setTargetAtTime(pitch / 2, now, 0.08);
     hum.putter.frequency.setTargetAtTime(11 + 26 * speed, now, 0.1);
     hum.filter.frequency.setTargetAtTime(
-      260 + 620 * speed + 200 * throttle,
+      950 + 1000 * speed + 350 * throttle,
       now,
       0.1,
     );
     hum.gain.gain.setTargetAtTime(
-      0.07 + 0.05 * speed + 0.04 * throttle,
+      0.24 + 0.09 * speed + 0.07 * throttle,
       now,
       0.1,
     );
@@ -85,12 +90,14 @@ export class AudioEngine {
     if (this.ctx?.state === "running") void this.ctx.suspend().catch(() => {});
   }
 
-  resume(): void {
+  readonly resume = (): void => {
     if (this.ctx && this.ctx.state !== "running" && this.ctx.state !== "closed")
       void this.ctx.resume().catch(() => {});
-  }
+  };
 
   dispose(): void {
+    window.removeEventListener("pointerdown", this.resume);
+    window.removeEventListener("keydown", this.resume);
     if (this.ctx && this.ctx.state !== "closed")
       void this.ctx.close().catch(() => {});
     this.ctx = null;
@@ -101,14 +108,14 @@ export class AudioEngine {
   private createHum(ctx: AudioContext, output: AudioNode): Hum {
     const body = ctx.createOscillator();
     body.type = "sawtooth";
-    body.frequency.value = 46;
+    body.frequency.value = 58;
     const sub = ctx.createOscillator();
     sub.type = "triangle";
-    sub.frequency.value = 23;
+    sub.frequency.value = 29;
 
     const filter = ctx.createBiquadFilter();
     filter.type = "lowpass";
-    filter.frequency.value = 260;
+    filter.frequency.value = 950;
     filter.Q.value = 1.2;
 
     // Amplitude wobble gives the single-cylinder "putt-putt" at idle.
@@ -124,7 +131,10 @@ export class AudioEngine {
     gain.gain.value = 0;
 
     body.connect(filter);
-    sub.connect(filter);
+    // Small speakers cannot play the sub; let the harmonics carry the sound.
+    const subLevel = ctx.createGain();
+    subLevel.gain.value = 0.35;
+    sub.connect(subLevel).connect(filter);
     filter.connect(tremolo).connect(gain).connect(output);
     body.start();
     sub.start();
@@ -136,8 +146,8 @@ export class AudioEngine {
     const end = at + BEEP_LENGTH;
     const envelope = ctx.createGain();
     envelope.gain.setValueAtTime(0, at);
-    envelope.gain.linearRampToValueAtTime(0.32, at + 0.008);
-    envelope.gain.setValueAtTime(0.32, end - 0.02);
+    envelope.gain.linearRampToValueAtTime(HORN_LEVEL, at + 0.008);
+    envelope.gain.setValueAtTime(HORN_LEVEL, end - 0.02);
     envelope.gain.linearRampToValueAtTime(0, end);
 
     // Nasal resonance of a small metal diaphragm horn.

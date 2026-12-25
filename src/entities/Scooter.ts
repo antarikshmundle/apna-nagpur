@@ -42,6 +42,9 @@ export class Scooter {
   /** Decaying 0..1 jolt from the latest bump, for the camera to read. */
   jolt = 0;
 
+  /** Height of the surface below; the visuals ease toward it. */
+  surfaceHeight = 0;
+
   private readonly model = createScooterModel();
   private readonly previousPosition = new Vector3();
   private previousHeading = 0;
@@ -52,6 +55,7 @@ export class Scooter {
   private yawRate = 0;
   private steer = 0;
 
+  private groundY = 0;
   private lean = 0;
   private pitch = 0;
   private bob = 0;
@@ -188,6 +192,12 @@ export class Scooter {
       this.position,
       alpha,
     );
+    this.groundY = lerp(
+      this.groundY,
+      this.surfaceHeight,
+      1 - Math.exp(-22 * frameDt),
+    );
+    model.root.position.y = this.groundY;
     model.root.rotation.y = lerp(this.previousHeading, this.heading, alpha);
 
     // Positive roll tips the scooter to its right, hence the sign.

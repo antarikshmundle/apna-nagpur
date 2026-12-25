@@ -30,7 +30,8 @@ export function GameCanvas() {
 
     // Loaded on demand so three.js never blocks the first paint.
     import("@/engine/GameEngine")
-      .then(({ GameEngine }) => {
+      .then(async ({ GameEngine }) => {
+        await GameEngine.preload();
         if (cancelled) return;
         const input = new InputManager();
         const audio = new AudioEngine();
@@ -42,6 +43,9 @@ export function GameCanvas() {
             onStats: (stats) => hudRef.current?.update(stats),
           });
           sessionRef.current = { engine, input, audio };
+          // Handy in the browser console; stripped from production builds.
+          if (process.env.NODE_ENV === "development")
+            Object.assign(window, { apnaNagpur: engine });
         } catch (error) {
           input.dispose();
           audio.dispose();

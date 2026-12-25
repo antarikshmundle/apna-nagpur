@@ -6,6 +6,7 @@ const BEEP_GAP = 0.07;
 /** Nodes of the always-running engine hum that need per-frame control. */
 interface Hum {
   body: OscillatorNode;
+  overtone: OscillatorNode;
   sub: OscillatorNode;
   putter: OscillatorNode;
   filter: BiquadFilterNode;
@@ -18,6 +19,7 @@ export class AudioEngine {
   private master: GainNode | null = null;
   private hum: Hum | null = null;
   private hornBusyUntil = 0;
+  private mooBusyUntil = 0;
   private muted = false;
 
   /** Must be called synchronously inside a user gesture (the PLAY click). */
@@ -50,6 +52,7 @@ export class AudioEngine {
     const speed = Math.min(Math.max(speedRatio, 0), 1);
     const pitch = 58 + 112 * Math.pow(speed, 0.8) + 10 * throttle;
     hum.body.frequency.setTargetAtTime(pitch, now, 0.08);
+    hum.overtone.frequency.setTargetAtTime(pitch * 5, now, 0.08);
     hum.sub.frequency.setTargetAtTime(pitch / 2, now, 0.08);
     hum.putter.frequency.setTargetAtTime(11 + 26 * speed, now, 0.1);
     hum.filter.frequency.setTargetAtTime(
@@ -73,6 +76,55 @@ export class AudioEngine {
     this.beep(ctx, master, start);
     this.beep(ctx, master, start + BEEP_LENGTH + BEEP_GAP);
     this.hornBusyUntil = start + 2 * BEEP_LENGTH + BEEP_GAP;
+  }
+
+  /** An unimpressed cow: neck bell, then a low two-formant moo. */
+  moo(): void {
+    const { ctx, master } = this;
+    if (!ctx || !master || ctx.state !== "running") return;
+    if (ctx.currentTime < this.mooBusyUntil) return;
+    // Waits for the horn to finish, so the reply is not buried under it.
+    const at = ctx.currentTime + 0.45;
+    const end = at + 1.25;
+    this.mooBusyUntil = end + 1.5;
+
+    for (const [delay, partial] of [[0, 1870], [0.02, 2790], [0.22, 1870]]) {
+      const bell = ctx.createOscillator();
+      const ring = ctx.createGain();
+      bell.frequency.value = partial;
+      ring.gain.setValueAtTime(0.09, at + delay);
+      ring.gain.exponentialRampToValueAtTime(0.0005, at + delay + 0.4);
+      bell.connect(ring).connect(master);
+      bell.start(at + delay);
+      bell.stop(at + delay + 0.42);
+      bell.onended = () => ring.disconnect();
+    }
+
+    const voice = ctx.createOscillator();
+    voice.type = "sawtooth";
+    voice.frequency.setValueAtTime(118, at);
+    voice.frequency.linearRampToValueAtTime(162, at + 0.35);
+    voice.frequency.linearRampToValueAtTime(104, end);
+    const breath = ctx.createGain();
+    breath.gain.setValueAtTime(0, at);
+    breath.gain.linearRampToValueAtTime(0.5, at + 0.22);
+    breath.gain.setValueAtTime(0.5, at + 0.8);
+    breath.gain.linearRampToValueAtTime(0, end);
+    breath.connect(master);
+    const formants = [330, 820].map((frequency) => {
+      const formant = ctx.createBiquadFilter();
+      formant.type = "bandpass";
+      formant.frequency.value = frequency;
+      formant.Q.value = 3;
+      voice.connect(formant).connect(breath);
+      return formant;
+    });
+    voice.start(at);
+    voice.stop(end + 0.02);
+    voice.onended = () => {
+      formants.forEach((formant) => formant.disconnect());
+      breath.disconnect();
+    };
   }
 
   setMuted(muted: boolean): void {
@@ -113,6 +165,13 @@ export class AudioEngine {
     sub.type = "triangle";
     sub.frequency.value = 29;
 
+    // Mid-range rasp that laptop and phone speakers can actually reproduce.
+    const overtone = ctx.createOscillator();
+    overtone.type = "sawtooth";
+    overtone.frequency.value = 58 * 5;
+    const overtoneLevel = ctx.createGain();
+    overtoneLevel.gain.value = 0.38;
+
     const filter = ctx.createBiquadFilter();
     filter.type = "lowpass";
     filter.frequency.value = 950;
@@ -131,15 +190,17 @@ export class AudioEngine {
     gain.gain.value = 0;
 
     body.connect(filter);
+    overtone.connect(overtoneLevel).connect(filter);
     // Small speakers cannot play the sub; let the harmonics carry the sound.
     const subLevel = ctx.createGain();
     subLevel.gain.value = 0.35;
     sub.connect(subLevel).connect(filter);
     filter.connect(tremolo).connect(gain).connect(output);
     body.start();
+    overtone.start();
     sub.start();
     putter.start();
-    return { body, sub, putter, filter, gain };
+    return { body, overtone, sub, putter, filter, gain };
   }
 
   private beep(ctx: AudioContext, output: AudioNode, at: number): void {

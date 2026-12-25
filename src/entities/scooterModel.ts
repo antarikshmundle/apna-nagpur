@@ -69,7 +69,7 @@ function sideProfile(
 }
 
 /** A capsule spanning two points: limbs, stalks and bars. */
-function limb(
+export function limb(
   from: readonly [number, number, number],
   to: readonly [number, number, number],
   radius: number,

@@ -30,6 +30,9 @@ export class InputManager {
   /** Fired once per horn press (key repeat is ignored). */
   onHorn: (() => void) | null = null;
 
+  /** Fired on R: put the scattered santra carts back. */
+  onReset: (() => void) | null = null;
+
   private readonly keys = new Set<string>();
   private readonly touches = new Set<InputAction>();
   private enabled = false;
@@ -68,14 +71,16 @@ export class InputManager {
     window.removeEventListener("keyup", this.handleKeyUp);
     window.removeEventListener("blur", this.reset);
     this.onHorn = null;
+    this.onReset = null;
     this.reset();
   }
 
   private readonly handleKeyDown = (event: KeyboardEvent): void => {
+    // Leave browser shortcuts (Ctrl+W, Cmd+R...) alone.
+    if (!this.enabled || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.code === "KeyR" && !event.repeat) this.onReset?.();
     const action = KEY_MAP[event.code];
-    // Leave browser shortcuts (Ctrl+W, Cmd+S...) alone.
-    if (!this.enabled || !action) return;
-    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (!action) return;
     event.preventDefault();
     if (event.repeat) return;
     if (action === "horn" && !this.isActive("horn")) this.onHorn?.();

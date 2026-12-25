@@ -4,8 +4,11 @@ import {
   Scene,
   WebGLRenderer,
 } from "three";
+import { SantraCarts } from "@/entities/SantraCarts";
 import { Scooter } from "@/entities/Scooter";
-import type { HudStats, Speedbreaker } from "@/types";
+import { StrayCows } from "@/entities/StrayCows";
+import { TrafficAI } from "@/entities/TrafficAI";
+import type { BoxCollider, HudStats, Speedbreaker } from "@/types";
 import { GoldenHour } from "@/world/GoldenHour";
 import { collideScooter, toLocal } from "@/world/collision";
 import { NagpurWorld } from "@/world/NagpurWorld";
@@ -46,6 +49,11 @@ export class GameEngine {
   /** Speedbreaker under the scooter, so each crossing bumps once. */
   private activeBreaker: Speedbreaker | null = null;
   private readonly scooter = new Scooter();
+  private readonly traffic: TrafficAI;
+  private readonly cows: StrayCows;
+  private readonly carts: SantraCarts;
+  /** Cows and carts, which traffic steers around. */
+  private readonly obstacles: BoxCollider[];
   private readonly resolution = new AdaptiveResolution(() =>
     this.applySize(),
   );
@@ -90,7 +98,17 @@ export class GameEngine {
     this.chase = new ChaseCamera((x, z, dirX, dirZ, max) =>
       world.clearance(x, z, dirX, dirZ, max),
     );
-    this.scene.add(world.object, this.scooter.object);
+    this.traffic = new TrafficAI(world);
+    this.cows = new StrayCows(world);
+    this.carts = new SantraCarts(world);
+    this.obstacles = [...this.cows.obstacles, ...this.carts.obstacles];
+    this.scene.add(
+      world.object,
+      this.scooter.object,
+      this.traffic.object,
+      this.cows.object,
+      this.carts.object,
+    );
     this.scooter.spawn(world.spawn.x, world.spawn.z, world.spawn.heading);
 
     this.resizeObserver = new ResizeObserver(this.resize);
@@ -105,7 +123,8 @@ export class GameEngine {
   start(): void {
     if (this.playing) return;
     this.playing = true;
-    this.input.onHorn = () => this.audio.horn();
+    this.input.onHorn = this.honk;
+    this.input.onReset = () => this.carts.reset();
     this.input.setEnabled(true);
   }
 
@@ -115,8 +134,12 @@ export class GameEngine {
     window.removeEventListener("resize", this.resize);
     document.removeEventListener("visibilitychange", this.handleVisibility);
     this.input.onHorn = null;
+    this.input.onReset = null;
     this.input.setEnabled(false);
     this.scooter.dispose();
+    this.traffic.dispose();
+    this.cows.dispose();
+    this.carts.dispose();
     this.world.dispose();
     this.lighting.dispose();
     this.scene.clear();
@@ -132,9 +155,14 @@ export class GameEngine {
     // A stalled tab must not turn into one giant physics leap.
     const dt = Math.min(Math.max(elapsed, 0), MAX_FRAME_DELTA);
 
+    this.traffic.observe(this.scooter, this.obstacles);
     this.accumulator += dt;
     while (this.accumulator >= FIXED_STEP) {
       this.scooter.step(FIXED_STEP, this.input.state);
+      this.traffic.step(FIXED_STEP, this.scooter);
+      this.cows.collide(this.scooter);
+      this.carts.collide(this.scooter);
+      // Walls last: whatever shoves the player, they stay on the map.
       collideScooter(this.scooter, this.world.colliders);
       this.checkSpeedbreakers();
       this.accumulator -= FIXED_STEP;
@@ -144,7 +172,11 @@ export class GameEngine {
       this.scooter.position.z,
     );
     this.world.update(dt);
-    this.scooter.render(this.accumulator / FIXED_STEP, dt);
+    const alpha = this.accumulator / FIXED_STEP;
+    this.scooter.render(alpha, dt);
+    this.traffic.render(alpha, FIXED_STEP);
+    this.cows.update(dt, this.scooter);
+    this.carts.update(dt, this.scooter);
 
     if (this.playing) {
       this.resolution.sample(elapsed);
@@ -159,6 +191,13 @@ export class GameEngine {
     );
     this.renderer.render(this.scene, this.chase.camera);
     this.publishStats(elapsed);
+  };
+
+  private readonly honk = (): void => {
+    const { x, z } = this.scooter.position;
+    this.audio.horn();
+    this.traffic.honk(x, z);
+    if (this.cows.honk(x, z) > 0) this.audio.moo();
   };
 
   private checkSpeedbreakers(): void {

@@ -19,7 +19,7 @@ import { createCanvasTexture } from "@/engine/canvasTexture";
 import { disposeObject3D } from "@/engine/dispose";
 import { MeshBatcher } from "@/engine/MeshBatcher";
 import type { BoxCollider, Collider, Speedbreaker, ZoneName } from "@/types";
-import { castToTallBoxes } from "./collision";
+import { castToTallBoxes, findContact } from "./collision";
 import {
   addInstances,
   box,
@@ -48,8 +48,8 @@ export class NagpurWorld {
   /** Left lane south of the roundabout, facing the Zero Mile. */
   readonly spawn = { x: 2.6, z: -28, heading: 0 };
 
-  private readonly path = new RoadPath();
-  private readonly signs: SignageGenerator;
+  readonly path = new RoadPath();
+  readonly signs: SignageGenerator;
   private readonly water: LakeWater;
   private readonly tallBoxes: BoxCollider[];
 
@@ -97,6 +97,15 @@ export class NagpurWorld {
     if (s < lakeStart - 30) return "SITABULDI MARKET";
     if (s < lakeEnd + 30) return "FUTALA LAKE";
     return "ZERO MILE";
+  }
+
+  /** Whether a circle on the ground touches no static obstacle. */
+  isClear(x: number, z: number, radius: number): boolean {
+    return !this.colliders.some((c) => findContact(x, z, radius, c));
+  }
+
+  isInsideBuilding(x: number, z: number): boolean {
+    return this.tallBoxes.some((c) => findContact(x, z, 0.12, c));
   }
 
   /** Free distance for the chase camera before it would enter a building. */

@@ -26,6 +26,8 @@ const TUNING = {
   /** Share of scrubbed sideways speed handed back as forward speed. */
   slipRecovery: 0.55,
   maxLean: 0.46,
+  /** Fastest a collision can throw the scooter back. */
+  maxKnockback: 5.5,
 } as const;
 
 /** Player scooter: arcade physics plus its procedural visuals. */
@@ -108,25 +110,52 @@ export class Scooter {
     this.jolt = Math.max(this.jolt, Math.min(s, 1));
   }
 
+  /** World-space velocity. */
+  get velocityX(): number {
+    return (
+      Math.sin(this.heading) * this.forwardSpeed +
+      Math.cos(this.heading) * this.lateralSpeed
+    );
+  }
+
+  get velocityZ(): number {
+    return (
+      Math.cos(this.heading) * this.forwardSpeed -
+      Math.sin(this.heading) * this.lateralSpeed
+    );
+  }
+
   /**
    * Pushes the scooter out of an obstacle and removes the speed going into it,
-   * so glancing hits slide along. (nx, nz) is the unit normal, pointing out.
+   * so glancing hits slide along. (nx, nz) is the unit normal, pointing out;
+   * (ox, oz) is the obstacle's own velocity. Returns the closing speed.
    */
-  resolveContact(nx: number, nz: number, depth: number): void {
+  resolveContact(
+    nx: number,
+    nz: number,
+    depth: number,
+    ox = 0,
+    oz = 0,
+  ): number {
     this.position.x += nx * depth;
     this.position.z += nz * depth;
-    const sin = Math.sin(this.heading);
-    const cos = Math.cos(this.heading);
-    let vx = sin * this.forwardSpeed + cos * this.lateralSpeed;
-    let vz = cos * this.forwardSpeed - sin * this.lateralSpeed;
-    const impact = -(vx * nx + vz * nz);
-    if (impact <= 0) return;
-    const push = impact * 1.25; // A little bounce.
+    let vx = this.velocityX;
+    let vz = this.velocityZ;
+    const along = vx * nx + vz * nz;
+    const obstacle = ox * nx + oz * nz;
+    const impact = obstacle - along;
+    if (impact <= 0) return 0;
+    // A little bounce, capped so a head-on hit shoves but never launches.
+    const rebound = Math.min(obstacle + impact * 0.25, TUNING.maxKnockback);
+    const push = Math.max(rebound - along, 0);
     vx += nx * push;
     vz += nz * push;
+    const sin = Math.sin(this.heading);
+    const cos = Math.cos(this.heading);
     this.forwardSpeed = vx * sin + vz * cos;
     this.lateralSpeed = vx * cos - vz * sin;
     if (impact > 1.5) this.triggerBump(impact / 10);
+    return impact;
   }
 
   /** Advances physics by one fixed step. */

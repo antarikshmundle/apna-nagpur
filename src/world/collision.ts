@@ -15,6 +15,69 @@ export function toLocal(box: BoxCollider, x: number, z: number) {
   return local;
 }
 
+export interface Contact {
+  /** Unit normal, pointing from the obstacle to the circle. */
+  nx: number;
+  nz: number;
+  depth: number;
+}
+
+const contact: Contact = { nx: 0, nz: 0, depth: 0 };
+
+/**
+ * Tests a circle against one obstacle. The result is reused by the next call,
+ * so read it straight away.
+ */
+export function findContact(
+  x: number,
+  z: number,
+  radius: number,
+  collider: Collider,
+): Readonly<Contact> | null {
+  const dx = x - collider.x;
+  const dz = z - collider.z;
+  if ("radius" in collider) {
+    const reach = collider.radius + radius;
+    const distanceSq = dx * dx + dz * dz;
+    if (distanceSq >= reach * reach || distanceSq === 0) return null;
+    const distance = Math.sqrt(distanceSq);
+    contact.nx = dx / distance;
+    contact.nz = dz / distance;
+    contact.depth = reach - distance;
+    return contact;
+  }
+
+  const { halfX, halfZ, yaw } = collider;
+  // Cheap reject before any trigonometry.
+  const broad = halfX + halfZ + radius;
+  if (Math.abs(dx) > broad || Math.abs(dz) > broad) return null;
+
+  const { x: lx, z: lz } = toLocal(collider, x, z);
+  const gapX = lx - Math.min(Math.max(lx, -halfX), halfX);
+  const gapZ = lz - Math.min(Math.max(lz, -halfZ), halfZ);
+  let nx = 0;
+  let nz = 0;
+  if (gapX === 0 && gapZ === 0) {
+    // Centre is inside the box: leave through the nearest face.
+    const toX = halfX - Math.abs(lx);
+    const toZ = halfZ - Math.abs(lz);
+    if (toX < toZ) nx = lx < 0 ? -1 : 1;
+    else nz = lz < 0 ? -1 : 1;
+    contact.depth = Math.min(toX, toZ) + radius;
+  } else {
+    const gap = Math.hypot(gapX, gapZ);
+    if (gap >= radius) return null;
+    nx = gapX / gap;
+    nz = gapZ / gap;
+    contact.depth = radius - gap;
+  }
+  const sin = Math.sin(yaw);
+  const cos = Math.cos(yaw);
+  contact.nx = nx * cos + nz * sin;
+  contact.nz = nz * cos - nx * sin;
+  return contact;
+}
+
 /** Pushes the scooter out of every obstacle it overlaps. */
 export function collideScooter(
   scooter: Scooter,
@@ -22,45 +85,8 @@ export function collideScooter(
 ): void {
   const { position, radius } = scooter;
   for (const collider of colliders) {
-    const dx = position.x - collider.x;
-    const dz = position.z - collider.z;
-    if ("radius" in collider) {
-      const reach = collider.radius + radius;
-      const distanceSq = dx * dx + dz * dz;
-      if (distanceSq >= reach * reach || distanceSq === 0) continue;
-      const distance = Math.sqrt(distanceSq);
-      scooter.resolveContact(dx / distance, dz / distance, reach - distance);
-      continue;
-    }
-
-    const { halfX, halfZ, yaw } = collider;
-    // Cheap reject before any trigonometry.
-    const broad = halfX + halfZ + radius;
-    if (Math.abs(dx) > broad || Math.abs(dz) > broad) continue;
-
-    const { x: lx, z: lz } = toLocal(collider, position.x, position.z);
-    const gapX = lx - Math.min(Math.max(lx, -halfX), halfX);
-    const gapZ = lz - Math.min(Math.max(lz, -halfZ), halfZ);
-    let nx = 0;
-    let nz = 0;
-    let depth: number;
-    if (gapX === 0 && gapZ === 0) {
-      // Centre is inside the box: leave through the nearest face.
-      const toX = halfX - Math.abs(lx);
-      const toZ = halfZ - Math.abs(lz);
-      if (toX < toZ) nx = lx < 0 ? -1 : 1;
-      else nz = lz < 0 ? -1 : 1;
-      depth = Math.min(toX, toZ) + radius;
-    } else {
-      const gap = Math.hypot(gapX, gapZ);
-      if (gap >= radius) continue;
-      nx = gapX / gap;
-      nz = gapZ / gap;
-      depth = radius - gap;
-    }
-    const sin = Math.sin(yaw);
-    const cos = Math.cos(yaw);
-    scooter.resolveContact(nx * cos + nz * sin, nz * cos - nx * sin, depth);
+    const hit = findContact(position.x, position.z, radius, collider);
+    if (hit) scooter.resolveContact(hit.nx, hit.nz, hit.depth);
   }
 }
 

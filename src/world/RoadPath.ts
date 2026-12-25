@@ -4,20 +4,7 @@ import {
   MathUtils,
   Path,
 } from "three";
-
-export interface RoadPoint {
-  x: number;
-  z: number;
-  /** Direction of travel; also the yaw that points a model along the road. */
-  heading: number;
-}
-
-export interface NearestRoad {
-  /** Metres along the loop, 0 <= s < length. */
-  s: number;
-  /** Metres from the centre line, positive to the left. */
-  offset: number;
-}
+import { SampledLoop } from "./SampledLoop";
 
 /** One edge of a ribbon: metres left of the centre line, and height. */
 export interface RibbonEdge {
@@ -30,7 +17,7 @@ const FOOTPATH_WIDTH = 2.6;
 const PROMENADE_WIDTH = 5.5;
 
 /** Distance along the loop at which it crosses the Zero Mile roundabout. */
-const ZERO_MILE_S = 90;
+export const ZERO_MILE_S = 90;
 /** Radius around the roundabout that belongs to the ring, not the loop. */
 const RING_CLEARANCE = 16;
 
@@ -39,8 +26,7 @@ const RING_CLEARANCE = 16;
  * -> south along Futala Lake -> back. Everything is placed by distance `s`
  * along it and a sideways offset.
  */
-export class RoadPath {
-  readonly length: number;
+export class RoadPath extends SampledLoop {
   /** Straights and landmarks other modules lay things out against. */
   readonly marks: {
     marketStart: number;
@@ -55,10 +41,6 @@ export class RoadPath {
   /** Loop range excluding the roundabout; `end` may exceed `length`. */
   readonly open: { start: number; end: number };
 
-  private readonly xs: number[] = [];
-  private readonly zs: number[] = [];
-  private readonly step: number;
-
   constructor() {
     const path = new Path()
       .moveTo(0, -90)
@@ -72,13 +54,15 @@ export class RoadPath {
       .lineTo(38, -130)
       .bezierCurveTo(14, -130, 0, -114, 0, -90);
     path.arcLengthDivisions = 1200;
-    this.length = path.getLength();
-    const count = Math.round(this.length);
-    this.step = this.length / count;
-    for (const point of path.getSpacedPoints(count).slice(0, count)) {
-      this.xs.push(point.x);
-      this.zs.push(point.y);
-    }
+    const length = path.getLength();
+    const count = Math.round(length);
+    super(
+      path
+        .getSpacedPoints(count)
+        .slice(0, count)
+        .map(({ x, y }) => ({ x, z: y })),
+      length,
+    );
     const near = (x: number, z: number) => this.nearest(x, z).s;
     this.marks = {
       marketStart: near(0, 32),
@@ -93,52 +77,6 @@ export class RoadPath {
     this.open = {
       start: ZERO_MILE_S + RING_CLEARANCE,
       end: this.length + ZERO_MILE_S - RING_CLEARANCE,
-    };
-  }
-
-  at(s: number, offset = 0): RoadPoint {
-    const n = this.xs.length;
-    const position = MathUtils.euclideanModulo(s / this.step, n);
-    const i = Math.floor(position) % n;
-    const j = (i + 1) % n;
-    const k = (i + 2) % n;
-    const h = (i + n - 1) % n;
-    const t = position - Math.floor(position);
-    // Central differences at both ends keep normals continuous.
-    const tx = MathUtils.lerp(this.xs[j] - this.xs[h], this.xs[k] - this.xs[i], t);
-    const tz = MathUtils.lerp(this.zs[j] - this.zs[h], this.zs[k] - this.zs[i], t);
-    const heading = Math.atan2(tx, tz);
-    return {
-      x: MathUtils.lerp(this.xs[i], this.xs[j], t) + Math.cos(heading) * offset,
-      z: MathUtils.lerp(this.zs[i], this.zs[j], t) - Math.sin(heading) * offset,
-      heading,
-    };
-  }
-
-  nearest(x: number, z: number): NearestRoad {
-    const { xs, zs } = this;
-    let best = 0;
-    let bestSq = Infinity;
-    for (let i = 0; i < xs.length; i++) {
-      const dx = x - xs[i];
-      const dz = z - zs[i];
-      const sq = dx * dx + dz * dz;
-      if (sq < bestSq) {
-        bestSq = sq;
-        best = i;
-      }
-    }
-    // Refine from the closest sample to the true foot of the perpendicular.
-    const s = best * this.step;
-    const point = this.at(s);
-    const dx = x - point.x;
-    const dz = z - point.z;
-    const sin = Math.sin(point.heading);
-    const cos = Math.cos(point.heading);
-    const along = MathUtils.clamp(dx * sin + dz * cos, -this.step, this.step);
-    return {
-      s: MathUtils.euclideanModulo(s + along, this.length),
-      offset: dx * cos - dz * sin,
     };
   }
 

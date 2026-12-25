@@ -58,6 +58,7 @@ const SIGNS = {
   sarees: shop("विदर्भ साडी सेंटर", "VIDARBHA SAREES", "#8c1458", "#ffffff", "#ffd257"),
   books: shop("नागपूर बुक डेपो", "NAGPUR BOOK DEPOT", "#143f8a", "#ffffff", "#ffd83d"),
   barfi: shop("संत्रा बर्फी", "ORANGE BARFI", "#f07a12", "#1b1208", "#1b1208"),
+  santra: shop("नागपुरी संत्री", "NAGPUR ORANGES", "#ffd23d", "#b8330a", "#1d5c23"),
   medical: shop("औषधालय", "MEDICAL STORES", "#f6f6f2", "#0a6b34", "#c4161c"),
   mobile: shop("मोबाईल रिपेअर", "MOBILE REPAIR", "#141414", "#ffffff", "#4fd8ff"),
   paan: shop("पान पॅलेस", "PAAN PALACE", "#186b2a", "#fff04d", "#ffffff"),

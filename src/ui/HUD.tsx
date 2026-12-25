@@ -20,6 +20,7 @@ const CONTROLS = [
   ["W A S D / Arrows", "Ride"],
   ["Shift", "Drift"],
   ["Space / H", "Horn"],
+  ["R", "Reset carts"],
 ] as const;
 
 export function HUD({ ref, muted, onToggleMute, onTouch }: HudProps) {

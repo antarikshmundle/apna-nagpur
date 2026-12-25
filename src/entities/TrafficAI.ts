@@ -1,0 +1,401 @@
+import {
+  BufferGeometry,
+  Color,
+  DynamicDrawUsage,
+  Euler,
+  Group,
+  InstancedMesh,
+  Material,
+  MathUtils,
+  Matrix4,
+  MeshBasicMaterial,
+  MeshLambertMaterial,
+  Quaternion,
+  Vector3,
+} from "three";
+import { disposeObject3D } from "@/engine/dispose";
+import { approach, clamp } from "@/engine/math";
+import type { BoxCollider } from "@/types";
+import { findContact } from "@/world/collision";
+import { seededRandom } from "@/world/context";
+import { LaneRoute } from "@/world/LaneRoute";
+import type { NagpurWorld } from "@/world/NagpurWorld";
+import type { Scooter } from "./Scooter";
+import {
+  createAutoGeometry,
+  createBikeGeometry,
+  createWheelGeometry,
+  type VehicleGeometry,
+} from "./trafficModels";
+
+const PER_DIRECTION = { autos: 6, bikes: 5 };
+const HORN_RANGE = 14;
+const GIVE_WAY_SECONDS = 2.8;
+/** Metres a vehicle pulls to its left for a horn. */
+const GIVE_WAY_SHIFT = 1.05;
+/** How far a vehicle may leave its lane centre: kerb side, oncoming side. */
+const MAX_LEFT = 1.5;
+const MAX_RIGHT = 1.9;
+const LOOK_AHEAD = 18;
+
+const AUTO_PAINT = [0x1b1c1e, 0x1f7a3d]; // Petrol black, CNG green.
+const BIKE_PAINT = [0xb3202a, 0x1d3f8f, 0x2a2c30, 0xe07b1a, 0x5d6b73];
+
+type Kind = "auto" | "bike";
+
+interface Vehicle {
+  kind: Kind;
+  model: VehicleGeometry;
+  /** Slot in its kind's instanced meshes, and first slot of its wheels. */
+  index: number;
+  wheelIndex: number;
+  route: number;
+  /** Metres along the route. */
+  d: number;
+  /** Metres left of the lane centre. */
+  lateral: number;
+  lateralRate: number;
+  speed: number;
+  cruise: number;
+  phase: number;
+  spin: number;
+  giveWay: number;
+  /** Decaying 1..0 rocking after a horn or a hit. */
+  wobble: number;
+  /** Seconds left standing still after a collision. */
+  stunned: number;
+  height: number;
+  collider: BoxCollider;
+}
+
+/** Something to steer around or stop for, in one route's coordinates. */
+interface Hazard {
+  d: number;
+  lateral: number;
+  /** Speed along the route; negative when oncoming. */
+  speed: number;
+  halfWidth: number;
+  halfLength: number;
+}
+
+interface Fleet {
+  base: InstancedMesh;
+  paint: InstancedMesh;
+  lights: InstancedMesh;
+}
+
+/**
+ * Autos and commuter bikes riding the loop in both directions. All vehicles
+ * share seven instanced meshes; the driving runs in the fixed physics step.
+ */
+export class TrafficAI {
+  readonly object = new Group();
+
+  private readonly routes: readonly LaneRoute[];
+  private readonly vehicles: Vehicle[] = [];
+  private readonly fleets: Record<Kind, Fleet>;
+  private readonly wheels: InstancedMesh;
+  /** Static and player hazards per route, refreshed once per frame. */
+  private readonly hazards: Hazard[][] = [[], []];
+  private time = 0;
+
+  private readonly matrix = new Matrix4();
+  private readonly wheelMatrix = new Matrix4();
+  private readonly position = new Vector3();
+  private readonly rotation = new Quaternion();
+  private readonly euler = new Euler(0, 0, 0, "YXZ");
+  private readonly unit = new Vector3(1, 1, 1);
+  private readonly wheelScale = new Vector3();
+  private readonly color = new Color();
+
+  constructor(private readonly world: NagpurWorld) {
+    this.routes = [new LaneRoute(world.path, 1), new LaneRoute(world.path, -1)];
+    const solid = new MeshLambertMaterial({ vertexColors: true });
+    const lamp = new MeshBasicMaterial({ vertexColors: true });
+    const models = {
+      auto: createAutoGeometry(solid),
+      bike: createBikeGeometry(solid),
+    };
+    this.populate(models);
+
+    const count = (kind: Kind) =>
+      this.vehicles.filter((v) => v.kind === kind).length;
+    const fleet = (kind: Kind): Fleet => ({
+      base: this.instances(models[kind].base, solid, count(kind)),
+      paint: this.instances(models[kind].paint, solid, count(kind)),
+      lights: this.instances(models[kind].lights, lamp, count(kind), false),
+    });
+    this.fleets = { auto: fleet("auto"), bike: fleet("bike") };
+    const wheelCount = this.vehicles.reduce(
+      (sum, v) => sum + v.model.wheels.length,
+      0,
+    );
+    this.wheels = this.instances(createWheelGeometry(solid), solid, wheelCount);
+
+    for (const { kind, index } of this.vehicles) {
+      const palette = kind === "auto" ? AUTO_PAINT : BIKE_PAINT;
+      this.fleets[kind].paint.setColorAt(
+        index,
+        this.color.set(palette[index % palette.length]),
+      );
+    }
+    this.render(1, 0);
+  }
+
+  /** Once per frame: locate the player and obstacles relative to each lane. */
+  observe(scooter: Scooter, obstacles: readonly BoxCollider[]): void {
+    this.routes.forEach((route, i) => {
+      const list = this.hazards[i];
+      list.length = 0;
+      const { x, z } = scooter.position;
+      const player = route.nearest(x, z);
+      const { heading } = route.at(player.s);
+      list.push({
+        d: player.s,
+        lateral: player.offset,
+        speed:
+          scooter.velocityX * Math.sin(heading) +
+          scooter.velocityZ * Math.cos(heading),
+        halfWidth: scooter.radius,
+        halfLength: scooter.radius,
+      });
+      for (const { x, z, halfX, halfZ } of obstacles) {
+        const { s, offset } = route.nearest(x, z);
+        if (Math.abs(offset) > 5) continue;
+        list.push({
+          d: s,
+          lateral: offset,
+          speed: 0,
+          halfWidth: Math.min(halfX, halfZ) + 0.15,
+          halfLength: Math.max(halfX, halfZ),
+        });
+      }
+    });
+  }
+
+  /** Horn at (x, z): everyone close by pulls left, flashing and rocking. */
+  honk(x: number, z: number): number {
+    let heard = 0;
+    for (const vehicle of this.vehicles) {
+      const { collider } = vehicle;
+      if (Math.hypot(collider.x - x, collider.z - z) > HORN_RANGE) continue;
+      vehicle.giveWay = GIVE_WAY_SECONDS;
+      vehicle.wobble = Math.max(vehicle.wobble, 0.7);
+      heard++;
+    }
+    return heard;
+  }
+
+  /** Advances driving by one fixed step and collides with the player. */
+  step(dt: number, scooter: Scooter): void {
+    this.time += dt;
+    for (const vehicle of this.vehicles) {
+      this.drive(vehicle, dt);
+      this.collide(vehicle, scooter);
+    }
+  }
+
+  /** @param alpha Progress from the previous physics step to the latest. */
+  render(alpha: number, stepSize: number): void {
+    const { matrix, wheelMatrix, position, rotation, euler, color } = this;
+    for (const v of this.vehicles) {
+      const lag = v.speed * (1 - alpha) * stepSize;
+      const pose = this.routes[v.route].at(v.d - lag, v.lateral);
+      const targetHeight = this.world.surfaceHeight(pose.x, pose.z);
+      v.height += (targetHeight - v.height) * 0.35;
+
+      const rocking =
+        Math.sin(this.time * 17) * v.wobble * 0.09 +
+        Math.sin(this.time * 9 + v.phase) * Math.min(v.speed, 8) * 0.0009;
+      const lean = v.kind === "bike" ? -v.lateralRate * 0.09 : 0;
+      const yaw = pose.heading + Math.atan2(v.lateralRate, Math.max(v.speed, 3));
+      rotation.setFromEuler(euler.set(0, yaw, rocking + lean));
+      matrix.compose(
+        position.set(pose.x, v.height, pose.z),
+        rotation,
+        this.unit,
+      );
+      const { base, paint, lights } = this.fleets[v.kind];
+      base.setMatrixAt(v.index, matrix);
+      paint.setMatrixAt(v.index, matrix);
+      lights.setMatrixAt(v.index, matrix);
+      const flash = v.giveWay > GIVE_WAY_SECONDS - 1.2;
+      const lit = flash && Math.sin(this.time * 28) > 0 ? 3 : 0.9;
+      lights.setColorAt(v.index, color.setScalar(lit));
+
+      v.model.wheels.forEach(({ x, z, radius }, i) => {
+        wheelMatrix.compose(
+          position.set(x, radius, z),
+          rotation.setFromEuler(euler.set(v.spin / radius, 0, 0)),
+          this.wheelScale.set(radius * 0.62, radius, radius),
+        );
+        this.wheels.setMatrixAt(v.wheelIndex + i, wheelMatrix.premultiply(matrix));
+      });
+    }
+    for (const { base, paint, lights } of Object.values(this.fleets)) {
+      for (const mesh of [base, paint, lights])
+        mesh.instanceMatrix.needsUpdate = true;
+      if (lights.instanceColor) lights.instanceColor.needsUpdate = true;
+    }
+    this.wheels.instanceMatrix.needsUpdate = true;
+  }
+
+  dispose(): void {
+    this.object.removeFromParent();
+    disposeObject3D(this.object);
+  }
+
+  private populate(models: Record<Kind, VehicleGeometry>): void {
+    const random = seededRandom(31); // As in MH 31.
+    const slots = { auto: 0, bike: 0 };
+    let wheelIndex = 0;
+    const perRoute = PER_DIRECTION.autos + PER_DIRECTION.bikes;
+    this.routes.forEach((route, routeIndex) => {
+      // The first slot starts well ahead of the waiting player.
+      const { x, z } = this.world.spawn;
+      const origin = route.nearest(x, z).s + 40;
+      const spacing = (route.length - 70) / perRoute;
+      for (let i = 0; i < perRoute; i++) {
+        const kind: Kind = i % 2 === 0 ? "auto" : "bike";
+        const model = models[kind];
+        const cruise =
+          kind === "auto" ? 6.8 + random() * 1.8 : 8.6 + random() * 2.4;
+        this.vehicles.push({
+          kind,
+          model,
+          index: slots[kind]++,
+          wheelIndex,
+          route: routeIndex,
+          d: origin + i * spacing + random() * 18,
+          lateral: 0,
+          lateralRate: 0,
+          speed: cruise,
+          cruise,
+          phase: random() * Math.PI * 2,
+          spin: 0,
+          giveWay: 0,
+          wobble: 0,
+          stunned: 0,
+          height: 0,
+          collider: {
+            x: 0,
+            z: 0,
+            yaw: 0,
+            halfX: model.halfWidth,
+            halfZ: model.halfLength,
+          },
+        });
+        wheelIndex += model.wheels.length;
+      }
+    });
+  }
+
+  private instances(
+    geometry: BufferGeometry,
+    material: Material,
+    count: number,
+    castShadow = true,
+  ): InstancedMesh {
+    const mesh = new InstancedMesh(geometry, material, count);
+    mesh.instanceMatrix.setUsage(DynamicDrawUsage);
+    mesh.castShadow = castShadow;
+    // Instances roam the whole city, so one bounding sphere is meaningless.
+    mesh.frustumCulled = false;
+    this.object.add(mesh);
+    return mesh;
+  }
+
+  private drive(v: Vehicle, dt: number): void {
+    const route = this.routes[v.route];
+    v.giveWay = Math.max(v.giveWay - dt, 0);
+    v.stunned = Math.max(v.stunned - dt, 0);
+    v.wobble = approach(v.wobble, 0, dt * 0.6);
+
+    let target =
+      v.giveWay > 0
+        ? GIVE_WAY_SHIFT
+        : Math.sin(this.time * 0.4 + v.phase) * 0.18;
+    let limit = v.stunned > 0 ? 0 : v.cruise;
+
+    const consider = (hazard: Hazard, mayOvertake: boolean) => {
+      const half = route.length / 2;
+      const ahead =
+        MathUtils.euclideanModulo(hazard.d - v.d + half, route.length) - half;
+      if (ahead < -4 || ahead > LOOK_AHEAD) return;
+      const clearance = v.model.halfWidth + hazard.halfWidth + 0.25;
+      if (mayOvertake && Math.abs(hazard.lateral - target) < clearance) {
+        // Pass on the right; dodge left only for oncoming riders or no room.
+        const right = hazard.lateral - clearance;
+        const left = hazard.lateral + clearance;
+        const leftFirst = hazard.speed < -1 && left <= MAX_LEFT;
+        if (!leftFirst && right >= -MAX_RIGHT) target = right;
+        else if (left <= MAX_LEFT) target = left;
+      }
+      if (ahead > 0 && Math.abs(hazard.lateral - v.lateral) < clearance - 0.15) {
+        const gap = ahead - v.model.halfLength - hazard.halfLength - 1.2;
+        limit = Math.min(limit, Math.max(hazard.speed, 0) + Math.max(gap, 0) * 1.3);
+      }
+    };
+
+    for (const other of this.vehicles) {
+      if (other === v || other.route !== v.route) continue;
+      consider(
+        {
+          d: other.d,
+          lateral: other.lateral,
+          speed: other.speed,
+          halfWidth: other.model.halfWidth,
+          halfLength: other.model.halfLength,
+        },
+        v.kind === "bike" || other.stunned > 0,
+      );
+    }
+    // Follow a moving player patiently; go around a parked one.
+    this.hazards[v.route].forEach((hazard) =>
+      consider(hazard, v.kind === "bike" || hazard.speed < 1.5),
+    );
+
+    v.speed = approach(v.speed, limit, dt * (limit < v.speed ? 14 : 3.2));
+    target = clamp(target, -MAX_RIGHT, MAX_LEFT);
+    // Vehicles need some forward roll to change line.
+    const agility = 1.9 * clamp(v.speed / 3, 0.25, 1);
+    const before = v.lateral;
+    if (v.stunned === 0)
+      v.lateral +=
+        clamp((target - v.lateral) * 2.5, -agility, agility) * dt;
+    const rate = (v.lateral - before) / dt;
+    v.lateralRate += (rate - v.lateralRate) * (1 - Math.exp(-10 * dt));
+
+    v.d = MathUtils.euclideanModulo(v.d + v.speed * dt, route.length);
+    v.spin = (v.spin + v.speed * dt) % (Math.PI * 200);
+    const { x, z, heading } = route.at(v.d, v.lateral);
+    v.collider.x = x;
+    v.collider.z = z;
+    v.collider.yaw = heading;
+  }
+
+  private collide(v: Vehicle, scooter: Scooter): void {
+    const { position, radius } = scooter;
+    // Slightly slimmer than the static-wall radius: near misses are the fun.
+    const hit = findContact(position.x, position.z, radius * 0.7, v.collider);
+    if (!hit) return;
+    const { nx, nz, depth } = hit;
+    const sin = Math.sin(v.collider.yaw);
+    const cos = Math.cos(v.collider.yaw);
+    const impact = scooter.resolveContact(
+      nx,
+      nz,
+      depth,
+      sin * v.speed,
+      cos * v.speed,
+    );
+    if (impact < 1) return;
+    scooter.triggerBump(clamp(impact / 8, 0.5, 1.4));
+    v.stunned = 0.9;
+    v.speed *= 0.25;
+    v.wobble = 1;
+    // Shoved sideways, away from the player.
+    const away = -(nx * cos - nz * sin);
+    v.lateral = clamp(v.lateral + away * 0.2, -MAX_RIGHT, MAX_LEFT);
+  }
+}

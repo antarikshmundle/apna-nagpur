@@ -12,6 +12,8 @@ const HICCUP_RATIO = 2.5;
 const STALL_SECONDS = 0.5;
 /** Consecutive slow windows before giving up sharpness. */
 const SLOW_WINDOWS = 3;
+/** Windows a step down gets to show an effect; one alone may be bad luck. */
+const VERDICT_WINDOWS = 3;
 /** Smooth windows before cautiously trying a sharper picture again. */
 const FIRST_CLIMB_WINDOWS = 12;
 const LONGEST_CLIMB_WINDOWS = 120;
@@ -45,6 +47,7 @@ export class AdaptiveResolution {
   private climbAge = Infinity;
   /** Frame rate that made it step down, until the step has been judged. */
   private fpsBeforeStep = 0;
+  private verdictWindows = 0;
 
   constructor(onChange: () => void) {
     this.onChange = onChange;
@@ -99,6 +102,7 @@ export class AdaptiveResolution {
   private judge(fps: number): void {
     if (this.fpsBeforeStep > 0) {
       const helped = fps >= this.fpsBeforeStep * 1.04;
+      if (!helped && ++this.verdictWindows < VERDICT_WINDOWS) return;
       this.fpsBeforeStep = 0;
       if (!helped) {
         // Something else is the limit, such as a 30 Hz battery saver.
@@ -129,6 +133,7 @@ export class AdaptiveResolution {
       const before = this.slowFpsTotal / this.slowWindows;
       this.moveTo(this.level + 1);
       this.fpsBeforeStep = before;
+      this.verdictWindows = 0;
       return;
     }
     // While holding off after a pointless step, keep counting towards zero.

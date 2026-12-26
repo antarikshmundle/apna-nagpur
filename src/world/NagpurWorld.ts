@@ -54,7 +54,7 @@ import { addKiosk, addWall, buildFutala, lakeShore, type Lake } from "./futala";
 import { RoadNetwork } from "./RoadNetwork";
 import { buildRoads, surfaceHeight } from "./roads";
 import { SignageGenerator } from "./SignageGenerator";
-import { buildSignals, type SignalArm } from "./signals";
+import { buildSignals, SIGNAL_PLANS, type SignalArm } from "./signals";
 import { buildSitabuldi } from "./sitabuldi";
 import { buildViaduct } from "./viaduct";
 import { buildZeroMile } from "./zeroMile";
@@ -139,7 +139,7 @@ export class NagpurWorld {
     const wallLights = buildColony(ctx);
     this.addTrees(ctx);
     this.addLamps(ctx, wallLights);
-    this.signalArms = buildSignals(ctx, "dharampeth");
+    this.signalArms = SIGNAL_PLANS.flatMap((plan) => buildSignals(ctx, plan));
     ctx.city.build(this.object, true, TILE);
     ctx.flat.build(this.object, false, TILE);
     // Every sign has a backing board, which already throws its shadow.

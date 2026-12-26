@@ -6,19 +6,18 @@ import {
   MeshBasicMaterial,
 } from "three";
 import { disposeObject3D } from "@/engine/dispose";
-import { LAMPS, type SignalArm, type SignalGroup } from "@/world/signals";
+import type { JunctionId } from "@/world/cityPlan";
+import {
+  ALL_RED,
+  AMBER,
+  LAMPS,
+  SIGNAL_PLANS,
+  type SignalArm,
+  type SignalGroup,
+  type SignalPlan,
+} from "@/world/signals";
 
 type Light = "red" | "amber" | "green";
-
-/** One round of the lights. Both groups are red wherever neither is named. */
-const PHASES: readonly { group?: SignalGroup; light?: Light; seconds: number }[] = [
-  { group: 0, light: "green", seconds: 12 },
-  { group: 0, light: "amber", seconds: 2.5 },
-  { seconds: 1.5 },
-  { group: 1, light: "green", seconds: 12 },
-  { group: 1, light: "amber", seconds: 2.5 },
-  { seconds: 1.5 },
-];
 
 /** Top to bottom, as on the post. */
 const LIGHTS: readonly Light[] = ["red", "amber", "green"];
@@ -33,16 +32,57 @@ const UNLIT: Record<Light, Color> = {
   green: new Color(0x0c3018),
 };
 
+/** The round of lights at one junction, on its own time. */
+class SignalClock {
+  /** Both groups are red wherever neither is named. */
+  private readonly phases: readonly {
+    group?: SignalGroup;
+    light?: Light;
+    seconds: number;
+  }[];
+  private phase = 0;
+  private elapsed = 0;
+
+  constructor({ green, offset }: SignalPlan) {
+    this.phases = [
+      { group: 0, light: "green", seconds: green[0] },
+      { group: 0, light: "amber", seconds: AMBER },
+      { seconds: ALL_RED },
+      { group: 1, light: "green", seconds: green[1] },
+      { group: 1, light: "amber", seconds: AMBER },
+      { seconds: ALL_RED },
+    ];
+    this.step(offset);
+  }
+
+  light(group: SignalGroup): Light {
+    const phase = this.phases[this.phase];
+    return phase.group === group && phase.light ? phase.light : "red";
+  }
+
+  /** Returns whether the lights changed. */
+  step(dt: number): boolean {
+    this.elapsed += dt;
+    const before = this.phase;
+    while (this.elapsed >= this.phases[this.phase].seconds) {
+      this.elapsed -= this.phases[this.phase].seconds;
+      this.phase = (this.phase + 1) % this.phases.length;
+    }
+    return this.phase !== before;
+  }
+}
+
 /**
- * The clock behind the traffic lights, and their lamps. It runs in the fixed
+ * The clocks behind the traffic lights, and their lamps. They run in the fixed
  * physics step with the traffic; lamps are only touched when one changes.
  */
 export class TrafficSignals {
   /** All lamps in one draw call. */
   readonly object: InstancedMesh;
 
-  private phase = 0;
-  private elapsed = 0;
+  private readonly clocks: ReadonlyMap<JunctionId, SignalClock> = new Map(
+    SIGNAL_PLANS.map((plan) => [plan.junction, new SignalClock(plan)]),
+  );
 
   constructor(readonly arms: readonly SignalArm[]) {
     this.object = new InstancedMesh(
@@ -64,18 +104,15 @@ export class TrafficSignals {
     this.paint();
   }
 
-  light(group: SignalGroup): Light {
-    const phase = PHASES[this.phase];
-    return phase.group === group && phase.light ? phase.light : "red";
+  light({ junction, group }: SignalArm): Light {
+    return this.clocks.get(junction)?.light(group) ?? "red";
   }
 
   step(dt: number): void {
-    this.elapsed += dt;
-    const { seconds } = PHASES[this.phase];
-    if (this.elapsed < seconds) return;
-    this.elapsed -= seconds;
-    this.phase = (this.phase + 1) % PHASES.length;
-    this.paint();
+    let changed = false;
+    for (const clock of this.clocks.values())
+      if (clock.step(dt)) changed = true;
+    if (changed) this.paint();
   }
 
   dispose(): void {
@@ -85,8 +122,8 @@ export class TrafficSignals {
 
   private paint(): void {
     const { object, arms } = this;
-    arms.forEach(({ group }, i) => {
-      const lit = this.light(group);
+    arms.forEach((arm, i) => {
+      const lit = this.light(arm);
       LIGHTS.forEach((light, k) =>
         object.setColorAt(
           i * LIGHTS.length + k,

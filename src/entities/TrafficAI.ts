@@ -26,7 +26,7 @@ import { CIRCUITS } from "@/world/cityPlan";
 import type { GoldenHour } from "@/world/GoldenHour";
 import { LaneRoute } from "@/world/LaneRoute";
 import type { NagpurWorld } from "@/world/NagpurWorld";
-import type { SignalGroup } from "@/world/signals";
+import type { SignalArm } from "@/world/signals";
 import type { Scooter } from "./Scooter";
 import {
   createAutoGeometry,
@@ -119,10 +119,10 @@ interface LocatedObstacle {
 
 /** Traffic lights as met on one route. */
 interface StopLine {
-  route: number;
+  /** Knows the junction and the direction, and so the light. */
+  arm: SignalArm;
   /** Metres along the route. */
   d: number;
-  group: SignalGroup;
   /** Amber or red. */
   closed: boolean;
   /** Too close to stop when it turned amber, so they carry on. */
@@ -178,7 +178,8 @@ export class TrafficAI {
     leftmost: Infinity,
     rightmost: -Infinity,
   };
-  private readonly stopLines: readonly StopLine[];
+  /** Per route, so that nobody minds the lights of another. */
+  private readonly stopLines: readonly (readonly StopLine[])[];
 
   private readonly matrix = new Matrix4();
   private readonly wheelMatrix = new Matrix4();
@@ -330,7 +331,7 @@ export class TrafficAI {
     this.object.removeFromParent();
     disposeObject3D(this.object);
     this.located.length = 0;
-    this.stopLines.forEach(({ committed }) => committed.clear());
+    this.stopLines.flat().forEach(({ committed }) => committed.clear());
     this.hazards.forEach((list) => (list.length = 0));
     this.casting.length = this.plain.length = 0;
   }
@@ -515,33 +516,36 @@ export class TrafficAI {
     return mesh;
   }
 
-  /** Pairs every signal with the routes that ride up to it. */
-  private findStopLines(): StopLine[] {
-    return this.signals.arms.flatMap(({ group, stop }) =>
-      this.routes.flatMap((route, index) => {
+  /** Pairs every route with the signals it rides up to. */
+  private findStopLines(): StopLine[][] {
+    return this.routes.map((route) =>
+      this.signals.arms.flatMap((arm) => {
+        const { stop } = arm;
         const { s, offset } = route.nearest(stop.x, stop.z);
         const turn = angleBetween(route.at(s).heading, stop.heading);
         if (Math.abs(offset) > 1.5 || Math.abs(turn) > 0.6) return [];
         const committed = new Set<Vehicle>();
-        return { route: index, d: s, group, closed: false, committed };
+        return { arm, d: s, closed: false, committed };
       }),
     );
   }
 
   /** At the start of amber, settles who may still cross. */
   private readSignals(): void {
-    for (const line of this.stopLines) {
-      const closed = this.signals.light(line.group) !== "green";
-      if (closed && !line.closed) {
-        line.committed.clear();
-        for (const v of this.vehicles) {
-          if (v.route !== line.route) continue;
-          const braking = (v.speed * v.speed) / (2 * SIGNAL_BRAKING);
-          if (this.roomBefore(line, v) < braking + STOP_GAP) line.committed.add(v);
+    for (let route = 0; route < this.stopLines.length; route++)
+      for (const line of this.stopLines[route]) {
+        const closed = this.signals.light(line.arm) !== "green";
+        if (closed && !line.closed) {
+          line.committed.clear();
+          for (const v of this.vehicles) {
+            if (v.route !== route) continue;
+            const braking = (v.speed * v.speed) / (2 * SIGNAL_BRAKING);
+            if (this.roomBefore(line, v) < braking + STOP_GAP)
+              line.committed.add(v);
+          }
         }
+        line.closed = closed;
       }
-      line.closed = closed;
-    }
   }
 
   /** From a vehicle's nose to the line; a whole lap once it has passed. */
@@ -554,8 +558,8 @@ export class TrafficAI {
   private obeySignals(v: Vehicle): void {
     const { plan } = this;
     plan.queueing = false;
-    for (const line of this.stopLines) {
-      if (line.route !== v.route || !line.closed) continue;
+    for (const line of this.stopLines[v.route]) {
+      if (!line.closed) continue;
       const room = this.roomBefore(line, v);
       if (room > QUEUE_ZONE) continue;
       // Held up short of the line, it has to wait after all.

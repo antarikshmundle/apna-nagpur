@@ -26,6 +26,7 @@ import { CIRCUITS } from "@/world/cityPlan";
 import type { GoldenHour } from "@/world/GoldenHour";
 import { LaneRoute } from "@/world/LaneRoute";
 import type { NagpurWorld } from "@/world/NagpurWorld";
+import type { SignalGroup } from "@/world/signals";
 import type { Scooter } from "./Scooter";
 import {
   createAutoGeometry,
@@ -33,6 +34,7 @@ import {
   createWheelGeometry,
   type VehicleGeometry,
 } from "./trafficModels";
+import type { TrafficSignals } from "./TrafficSignals";
 
 /** One vehicle for this many metres of lane, on average. */
 const SPACING = 135;
@@ -55,6 +57,14 @@ const GIVE_WAY_SHIFT = 1.05;
 const MAX_LEFT = 1.5;
 const MAX_RIGHT = 2.2;
 const LOOK_AHEAD = 18;
+/** Metres before a stop line in which vehicles queue up behind each other. */
+const QUEUE_ZONE = 40;
+/** Air between vehicles side by side, and how far ahead still counts. */
+const BESIDE = { across: 0.08, along: 0.3 };
+/** Room left between the first vehicle and the stop line. */
+const STOP_GAP = 0.6;
+/** Braking for a red light, in m/s²: calmer than for an obstacle. */
+const SIGNAL_BRAKING = 4.5;
 
 const AUTO_PAINT = [0x1b1c1e, 0x1f7a3d]; // Petrol black, CNG green.
 const BIKE_PAINT = [0xb3202a, 0x1d3f8f, 0x2a2c30, 0xe07b1a, 0x5d6b73];
@@ -107,6 +117,18 @@ interface LocatedObstacle {
   hazards: readonly (Hazard | null)[];
 }
 
+/** Traffic lights as met on one route. */
+interface StopLine {
+  route: number;
+  /** Metres along the route. */
+  d: number;
+  group: SignalGroup;
+  /** Amber or red. */
+  closed: boolean;
+  /** Too close to stop when it turned amber, so they carry on. */
+  committed: Set<Vehicle>;
+}
+
 /** What happened to the player in one step. */
 export interface TrafficReport {
   /** Hardest closing speed, 0 without a hit. */
@@ -148,7 +170,15 @@ export class TrafficAI {
     halfLength: 0,
   };
   /** Line and top speed the vehicle being driven has settled on so far. */
-  private readonly plan = { target: 0, limit: 0 };
+  private readonly plan = {
+    target: 0,
+    limit: 0,
+    queueing: false,
+    /** How far it can move over before touching whoever is beside it. */
+    leftmost: Infinity,
+    rightmost: -Infinity,
+  };
+  private readonly stopLines: readonly StopLine[];
 
   private readonly matrix = new Matrix4();
   private readonly wheelMatrix = new Matrix4();
@@ -165,9 +195,13 @@ export class TrafficAI {
   private readonly casting: Vehicle[] = [];
   private readonly plain: Vehicle[] = [];
 
-  constructor(private readonly world: NagpurWorld) {
+  constructor(
+    private readonly world: NagpurWorld,
+    private readonly signals: TrafficSignals,
+  ) {
     this.routes = CIRCUITS.map((circuit) => new LaneRoute(world.network, circuit));
     this.hazards = this.routes.map(() => []);
+    this.stopLines = this.findStopLines();
     const solid = new MeshLambertMaterial({ vertexColors: true });
     const lamp = new MeshBasicMaterial({ vertexColors: true });
     const models = {
@@ -243,6 +277,7 @@ export class TrafficAI {
     const { report } = this;
     report.impact = 0;
     report.passes = 0;
+    this.readSignals();
     for (const vehicle of this.vehicles) {
       this.drive(vehicle, dt);
       const impact = this.collide(vehicle, scooter);
@@ -295,6 +330,7 @@ export class TrafficAI {
     this.object.removeFromParent();
     disposeObject3D(this.object);
     this.located.length = 0;
+    this.stopLines.forEach(({ committed }) => committed.clear());
     this.hazards.forEach((list) => (list.length = 0));
     this.casting.length = this.plain.length = 0;
   }
@@ -479,6 +515,58 @@ export class TrafficAI {
     return mesh;
   }
 
+  /** Pairs every signal with the routes that ride up to it. */
+  private findStopLines(): StopLine[] {
+    return this.signals.arms.flatMap(({ group, stop }) =>
+      this.routes.flatMap((route, index) => {
+        const { s, offset } = route.nearest(stop.x, stop.z);
+        const turn = angleBetween(route.at(s).heading, stop.heading);
+        if (Math.abs(offset) > 1.5 || Math.abs(turn) > 0.6) return [];
+        const committed = new Set<Vehicle>();
+        return { route: index, d: s, group, closed: false, committed };
+      }),
+    );
+  }
+
+  /** At the start of amber, settles who may still cross. */
+  private readSignals(): void {
+    for (const line of this.stopLines) {
+      const closed = this.signals.light(line.group) !== "green";
+      if (closed && !line.closed) {
+        line.committed.clear();
+        for (const v of this.vehicles) {
+          if (v.route !== line.route) continue;
+          const braking = (v.speed * v.speed) / (2 * SIGNAL_BRAKING);
+          if (this.roomBefore(line, v) < braking + STOP_GAP) line.committed.add(v);
+        }
+      }
+      line.closed = closed;
+    }
+  }
+
+  /** From a vehicle's nose to the line; a whole lap once it has passed. */
+  private roomBefore(line: StopLine, v: Vehicle): number {
+    const { length } = this.routes[v.route];
+    return MathUtils.euclideanModulo(line.d - v.d, length) - v.model.halfLength;
+  }
+
+  /** Slows the vehicle down for a red or amber light ahead. */
+  private obeySignals(v: Vehicle): void {
+    const { plan } = this;
+    plan.queueing = false;
+    for (const line of this.stopLines) {
+      if (line.route !== v.route || !line.closed) continue;
+      const room = this.roomBefore(line, v);
+      if (room > QUEUE_ZONE) continue;
+      // Held up short of the line, it has to wait after all.
+      if (v.speed < 1 && room > 0) line.committed.delete(v);
+      if (line.committed.has(v)) continue;
+      plan.queueing = true;
+      const braking = Math.sqrt(2 * SIGNAL_BRAKING * Math.max(room - STOP_GAP, 0));
+      plan.limit = Math.min(plan.limit, braking);
+    }
+  }
+
   private drive(v: Vehicle, dt: number): void {
     const route = this.routes[v.route];
     v.giveWay = Math.max(v.giveWay - dt, 0);
@@ -496,6 +584,9 @@ export class TrafficAI {
     );
     plan.limit = v.stunned > 0 ? 0 : v.cruise * (1 - 0.45 * Math.min(bend, 1));
 
+    this.obeySignals(v);
+    plan.leftmost = Infinity;
+    plan.rightmost = -Infinity;
     for (const other of this.vehicles) {
       if (other === v || other.route !== v.route) continue;
       neighbour.d = other.d;
@@ -503,8 +594,14 @@ export class TrafficAI {
       neighbour.speed = other.speed;
       neighbour.halfWidth = other.model.halfWidth;
       neighbour.halfLength = other.model.halfLength;
-      this.consider(v, neighbour, v.kind === "bike" || other.stunned > 0);
+      const ahead = this.consider(
+        v,
+        neighbour,
+        v.kind === "bike" || other.stunned > 0,
+      );
+      this.keepApart(v, neighbour, ahead);
     }
+    plan.queueing = false;
     // Follow a moving player patiently; go around a parked one.
     for (const hazard of this.hazards[v.route])
       this.consider(v, hazard, v.kind === "bike" || hazard.speed < 1.5);
@@ -516,8 +613,11 @@ export class TrafficAI {
     const agility = 1.9 * clamp(v.speed / 3, 0.25, 1);
     const before = v.lateral;
     if (v.stunned === 0)
-      v.lateral +=
-        clamp((target - v.lateral) * 2.5, -agility, agility) * dt;
+      v.lateral = clamp(
+        v.lateral + clamp((target - v.lateral) * 2.5, -agility, agility) * dt,
+        plan.rightmost,
+        plan.leftmost,
+      );
     const rate = (v.lateral - before) / dt;
     v.lateralRate += (rate - v.lateralRate) * (1 - Math.exp(-10 * dt));
 
@@ -529,16 +629,41 @@ export class TrafficAI {
     v.collider.yaw = heading;
   }
 
-  /** Adjusts the plan for one obstacle in the same lane. */
-  private consider(v: Vehicle, hazard: Hazard, mayOvertake: boolean): void {
+  /** Two bikes passing the same auto must not steer into each other. */
+  private keepApart(v: Vehicle, other: Hazard, ahead: number): void {
+    const reach = v.model.halfLength + other.halfLength + BESIDE.along;
+    if (Math.abs(ahead) > reach) return;
+    const { plan } = this;
+    const width = v.model.halfWidth + other.halfWidth + BESIDE.across;
+    // Never pushes anyone over: staying put is always allowed.
+    if (other.lateral > v.lateral)
+      plan.leftmost = Math.min(
+        plan.leftmost,
+        Math.max(other.lateral - width, v.lateral),
+      );
+    else
+      plan.rightmost = Math.max(
+        plan.rightmost,
+        Math.min(other.lateral + width, v.lateral),
+      );
+  }
+
+  /**
+   * Adjusts the plan for one obstacle in the same lane. Returns how far ahead
+   * it is.
+   */
+  private consider(v: Vehicle, hazard: Hazard, mayOvertake: boolean): number {
     const { plan } = this;
     const { length } = this.routes[v.route];
     const half = length / 2;
     const ahead =
       MathUtils.euclideanModulo(hazard.d - v.d + half, length) - half;
-    if (ahead < -4 || ahead > LOOK_AHEAD) return;
+    if (ahead < -4 || ahead > LOOK_AHEAD) return ahead;
     const clearance = v.model.halfWidth + hazard.halfWidth + 0.25;
-    if (mayOvertake && Math.abs(hazard.lateral - plan.target) < clearance) {
+    // In a queue, bikes finish passing whoever is alongside but start no more.
+    const isBeside = ahead < v.model.halfLength + hazard.halfLength;
+    const mayPass = mayOvertake && (isBeside || !plan.queueing);
+    if (mayPass && Math.abs(hazard.lateral - plan.target) < clearance) {
       // Pass on the right; dodge left only for oncoming riders or no room.
       const right = hazard.lateral - clearance;
       const left = hazard.lateral + clearance;
@@ -553,6 +678,7 @@ export class TrafficAI {
         Math.max(hazard.speed, 0) + Math.max(gap, 0) * 1.3,
       );
     }
+    return ahead;
   }
 
   private collide(v: Vehicle, scooter: Scooter): number {

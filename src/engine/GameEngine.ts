@@ -10,6 +10,7 @@ import { SantraCarts } from "@/entities/SantraCarts";
 import { Scooter } from "@/entities/Scooter";
 import { StrayCows } from "@/entities/StrayCows";
 import { TrafficAI } from "@/entities/TrafficAI";
+import { TrafficSignals } from "@/entities/TrafficSignals";
 import type {
   BoxCollider,
   HudStats,
@@ -80,6 +81,7 @@ export class GameEngine {
   /** Speedbreaker under the scooter, so each crossing bumps once. */
   private activeBreaker: Speedbreaker | null = null;
   private readonly scooter = new Scooter();
+  private readonly signals: TrafficSignals;
   private readonly traffic: TrafficAI;
   private readonly cows: StrayCows;
   private readonly carts: SantraCarts;
@@ -186,7 +188,9 @@ export class GameEngine {
           onMissionEnd(result);
         },
       });
-      this.traffic = new TrafficAI(world);
+      this.signals = new TrafficSignals(world.signalArms);
+      cleanups.push(() => this.signals.dispose());
+      this.traffic = new TrafficAI(world, this.signals);
       cleanups.push(() => this.traffic.dispose());
       this.cows = new StrayCows(world);
       cleanups.push(() => this.cows.dispose());
@@ -196,6 +200,7 @@ export class GameEngine {
       this.scene.add(
         world.object,
         this.scooter.object,
+        this.signals.object,
         this.traffic.object,
         this.cows.object,
         this.carts.object,
@@ -372,6 +377,7 @@ export class GameEngine {
   private step(controls: Readonly<InputState>): void {
     const { scooter, mission } = this;
     scooter.step(FIXED_STEP, controls);
+    this.signals.step(FIXED_STEP);
     const { impact, passes } = this.traffic.step(FIXED_STEP, scooter);
     mission.crash("traffic", impact);
     for (let i = 0; i < passes; i++) mission.addStyle("pass");

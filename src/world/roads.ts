@@ -58,6 +58,8 @@ function stripes(a: string, b: string): CanvasTexture {
 const PIECE = 40;
 /** Zebra crossing: metres from the junction to its near and far edge. */
 const ZEBRA = { near: 0.9, far: 3.9 };
+/** The same for the edge of the stop line where vehicles wait. */
+export const STOP_LINE = ZEBRA.far + 1.1;
 
 const SPEEDBREAKERS: readonly (readonly [RoadId, number])[] = [
   ["marketSouth", 52],
@@ -231,7 +233,7 @@ function addPaint(
       );
     }
     // Stop line across the lane that approaches the junction.
-    const [a, b] = [inward(ZEBRA.far + 0.7), inward(ZEBRA.far + 1.1)];
+    const [a, b] = [inward(ZEBRA.far + 0.7), inward(STOP_LINE)];
     const approach = which === "to" ? 1 : -1;
     const edges = [approach * 0.3, approach * (halfWidth - 0.4)];
     flat.add(

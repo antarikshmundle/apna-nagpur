@@ -6,6 +6,7 @@ import {
 } from "three";
 import { MahaMetro } from "@/entities/MahaMetro";
 import { MissionBeacon } from "@/entities/MissionBeacon";
+import { Pedestrians } from "@/entities/Pedestrians";
 import { SantraCarts } from "@/entities/SantraCarts";
 import { Scooter } from "@/entities/Scooter";
 import { StrayCows } from "@/entities/StrayCows";
@@ -85,6 +86,7 @@ export class GameEngine {
   private readonly traffic: TrafficAI;
   private readonly cows: StrayCows;
   private readonly carts: SantraCarts;
+  private readonly pedestrians: Pedestrians;
   private readonly metro = new MahaMetro();
   /** Cows and carts, which traffic steers around. */
   private readonly obstacles: BoxCollider[];
@@ -196,6 +198,8 @@ export class GameEngine {
       cleanups.push(() => this.cows.dispose());
       this.carts = new SantraCarts(world);
       cleanups.push(() => this.carts.dispose());
+      this.pedestrians = new Pedestrians(world);
+      cleanups.push(() => this.pedestrians.dispose());
       this.obstacles = [...this.cows.obstacles, ...this.carts.obstacles];
       this.scene.add(
         world.object,
@@ -204,6 +208,7 @@ export class GameEngine {
         this.traffic.object,
         this.cows.object,
         this.carts.object,
+        this.pedestrians.object,
         this.metro.object,
         this.beacon.object,
       );
@@ -236,7 +241,7 @@ export class GameEngine {
     await this.warmingUp; // An outdated one still has to tidy up.
     if (isCancelled()) return;
     this.update(0);
-    this.renderTraffic(true);
+    this.renderStreetLife(true);
     this.warmingUp = warmUp(
       this.renderer,
       this.scene,
@@ -337,6 +342,7 @@ export class GameEngine {
     scooter.render(this.accumulator / FIXED_STEP, simDt);
     if (this.cows.update(simDt, scooter) > 0) mission.addStyle("cow");
     this.carts.update(simDt, scooter);
+    this.pedestrians.update(simDt);
 
     // Photo mode stops the delivery clock and hides its beacon.
     if (this.playing && !photoMode) mission.update(simDt, x, z, scooter.speed);
@@ -358,12 +364,12 @@ export class GameEngine {
       this.scooter.object.position,
       this.chase.camera.position,
     );
-    this.renderTraffic();
+    this.renderStreetLife();
   }
 
   /** Needs this frame's camera and sun, to skip what neither can see. */
-  private renderTraffic(everything = false): void {
-    const { traffic, accumulator, chase, lighting } = this;
+  private renderStreetLife(everything = false): void {
+    const { traffic, pedestrians, accumulator, chase, lighting } = this;
     traffic.render(
       accumulator / FIXED_STEP,
       FIXED_STEP,
@@ -371,6 +377,7 @@ export class GameEngine {
       lighting,
       everything,
     );
+    pedestrians.render(chase.camera, lighting, everything);
   }
 
   /** One fixed physics step, reporting what happened to the mission. */
@@ -383,6 +390,8 @@ export class GameEngine {
     for (let i = 0; i < passes; i++) mission.addStyle("pass");
     mission.crash("cow", this.cows.collide(scooter));
     if (this.carts.collide(scooter)) mission.addStyle("cart");
+    // A bump into someone costs no poha.
+    this.pedestrians.collide(scooter);
     // Walls last: whatever shoves the player, they stay on the map.
     mission.crash("wall", collideScooter(scooter, this.world.colliders));
     this.checkSpeedbreakers();

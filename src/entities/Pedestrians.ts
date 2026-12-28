@@ -77,6 +77,8 @@ const WAIT_DISTANCE = 2;
 const BACKING_DISTANCE = 1.3;
 /** Least distance between two walkers, along their way. */
 const WALKING_GAP = 0.9;
+/** Closer than this, someone stepping away makes their neighbour move too. */
+const CROWDED_GAP = WALKING_GAP + 0.1;
 /** Below 1, to round off the turning points of a stride. */
 const STRIDE_SHARPNESS = 0.98;
 /** Makes a planted foot move back as fast as the body moves on. */
@@ -127,6 +129,8 @@ interface Walker extends Person {
   heading: number;
   /** Negative while stepping back. */
   speed: number;
+  /** What `speed` is changing towards. */
+  wanted: number;
 }
 
 /**
@@ -189,17 +193,21 @@ export class Pedestrians {
 
   /** Moves the walkers on by one fixed physics step. */
   step(dt: number, scooter: Scooter): void {
-    for (const walkers of this.walks)
+    for (const walkers of this.walks) {
+      for (const walker of walkers)
+        walker.wanted = desiredSpeed(walker, scooter.position);
+      makeWay(walkers);
       walkers.forEach((walker, i) => {
-        const { walk, collider, distance } = walker;
-        const target = desiredSpeed(walker, scooter.position);
-        const speed = approach(walker.speed, target, WALKING_ACCELERATION * dt);
-        const gap = (from: number, to: number) =>
-          Math.max(MathUtils.euclideanModulo(to - from, walk.length) - WALKING_GAP, 0);
+        const { walk, collider, wanted } = walker;
+        const speed = approach(walker.speed, wanted, WALKING_ACCELERATION * dt);
         const count = walkers.length;
-        const ahead = walkers[(i + 1) % count].distance;
-        const behind = walkers[(i + count - 1) % count].distance;
-        const moved = clamp(speed * dt, -gap(behind, distance), gap(distance, ahead));
+        const ahead = walkers[(i + 1) % count];
+        const behind = walkers[(i + count - 1) % count];
+        const moved = clamp(
+          speed * dt,
+          Math.min(WALKING_GAP - gapBetween(behind, walker), 0),
+          Math.max(gapBetween(walker, ahead) - WALKING_GAP, 0),
+        );
         walker.speed = moved / dt;
         walker.moved = moved;
         walker.distance += moved;
@@ -208,6 +216,7 @@ export class Pedestrians {
         collider.z = z;
         walker.heading = heading;
       });
+    }
   }
 
   /**
@@ -376,6 +385,35 @@ function desiredSpeed({ collider, heading }: Walker, scooter: Point): number {
   return isAhead ? -BACKING_SPEED : BACKING_SPEED;
 }
 
+/** Metres along the walk from one walker to the next one ahead. */
+function gapBetween(behind: Walker, ahead: Walker): number {
+  return MathUtils.euclideanModulo(
+    ahead.distance - behind.distance,
+    behind.walk.length,
+  );
+}
+
+/**
+ * Passes stepping away on down a crowded line. Otherwise those standing next
+ * in line would hold everyone in place, with the scooter stuck among them.
+ */
+function makeWay(walkers: readonly Walker[]): void {
+  const count = walkers.length;
+  for (let round = 1; round < count; round++)
+    walkers.forEach((walker, i) => {
+      const { wanted } = walker;
+      if (wanted < 0) {
+        const behind = walkers[(i + count - 1) % count];
+        if (gapBetween(behind, walker) < CROWDED_GAP)
+          behind.wanted = Math.min(behind.wanted, wanted);
+      } else if (wanted > WALKING_SPEED) {
+        const ahead = walkers[(i + 1) % count];
+        if (gapBetween(walker, ahead) < CROWDED_GAP)
+          ahead.wanted = Math.max(ahead.wanted, wanted);
+      }
+    });
+}
+
 /** Puts a walker's figure between its last two steps, legs and all. */
 function placeFigure(walker: Walker, alpha: number): void {
   const { walk, moved, speed, size, strides } = walker;
@@ -468,6 +506,7 @@ function placeWalkers(world: NagpurWorld): Walker[][] {
         moved: 0,
         heading,
         speed: WALKING_SPEED,
+        wanted: WALKING_SPEED,
       };
     });
   });

@@ -5,7 +5,9 @@ import {
   Frustum,
   Group,
   InstancedMesh,
+  MathUtils,
   Matrix4,
+  Mesh,
   MeshLambertMaterial,
   type PerspectiveCamera,
   Quaternion,
@@ -14,17 +16,19 @@ import {
 } from "three";
 import { disposeObject3D } from "@/engine/dispose";
 import { approach, clamp } from "@/engine/math";
-import type { Collider, Point } from "@/types";
+import type { CircleCollider, Collider, Point } from "@/types";
 import { SUN_DIRECTION } from "@/world/atmosphere";
 import type { RoadId } from "@/world/cityPlan";
 import { findContact } from "@/world/collision";
 import { seededRandom } from "@/world/context";
+import { FootpathWalk, WALKS } from "@/world/footpathWalks";
 import type { GoldenHour } from "@/world/GoldenHour";
 import type { NagpurWorld } from "@/world/NagpurWorld";
 import {
   createBodyGeometry,
   createSariGeometry,
   createShirtGeometry,
+  STRIDE,
 } from "./pedestrianModels";
 import type { Scooter } from "./Scooter";
 
@@ -63,6 +67,21 @@ const CAMERA_ROOM = 0.9;
 const YIELD = 0.6;
 const STAGGER_SECONDS = 0.6;
 
+/** Metres per second. */
+const WALKING_SPEED = 1.25;
+const BACKING_SPEED = 1.6;
+/** How quickly walkers start and stop, m/s². */
+const WALKING_ACCELERATION = 5;
+/** Walkers wait for a scooter this close, and step away from a closer one. */
+const WAIT_DISTANCE = 2;
+const BACKING_DISTANCE = 1.3;
+/** Least distance between two walkers, along their way. */
+const WALKING_GAP = 0.9;
+/** Below 1, to round off the turning points of a stride. */
+const STRIDE_SHARPNESS = 0.98;
+/** Makes a planted foot move back as fast as the body moves on. */
+const STRIDE_PACE = Math.asin(STRIDE_SHARPNESS) / STRIDE_SHARPNESS / STRIDE;
+
 /** Ball around a person and their whole shadow on the ground. */
 const SHADOW = {
   x: (-SUN_DIRECTION.x / SUN_DIRECTION.y) * (HEIGHT / 2),
@@ -85,6 +104,8 @@ interface Person extends Point {
   stagger: number;
   awayX: number;
   awayZ: number;
+  /** Shares of the two walking poses, left foot in front first. */
+  strides: [number, number];
 }
 
 /**
@@ -96,15 +117,30 @@ interface Company {
   members: readonly Person[];
 }
 
+/** Moves in the physics step, unlike the figure, which is drawn in between. */
+interface Walker extends Person {
+  collider: CircleCollider;
+  walk: FootpathWalk;
+  /** Metres along the walk, and how many of them came with the last step. */
+  distance: number;
+  moved: number;
+  heading: number;
+  /** Negative while stepping back. */
+  speed: number;
+}
+
 /**
- * People standing about on the footpaths. They have their own seed and are
- * placed after the city, which therefore stays exactly as it was. Traffic
- * never leaves the road, so it knows nothing of them.
+ * People standing about on the footpaths or strolling up and down. They have
+ * their own seeds and are placed after the city, which therefore stays exactly
+ * as it was. Traffic never leaves the road, so it knows nothing of them.
  */
 export class Pedestrians {
   readonly object = new Group();
   readonly groups: readonly Company[];
 
+  /** Those on the same walk, each one behind the next. */
+  private readonly walks: readonly (readonly Walker[])[];
+  private readonly walkers: readonly Walker[];
   private readonly people: readonly Person[];
   /** Skin and hair of everyone, then one mesh for each outfit. */
   private readonly bodies: InstancedMesh;
@@ -123,9 +159,20 @@ export class Pedestrians {
   /** People to draw this frame, and those among them throwing shadows. */
   private readonly casting: Person[] = [];
   private readonly plain: Person[] = [];
+  /** Never drawn: only carries a pose over to an instance. */
+  private readonly stance = new Mesh();
 
   constructor(world: NagpurWorld) {
-    this.groups = placeGroups(world);
+    const standing = placeGroups(world);
+    this.walks = placeWalkers(world);
+    this.walkers = this.walks.flat();
+    this.groups = [
+      ...standing,
+      ...this.walkers.map((walker) => ({
+        collider: walker.collider,
+        members: [walker],
+      })),
+    ];
     this.people = this.groups.flatMap(({ members }) => members);
     const material = new MeshLambertMaterial({ vertexColors: true });
     const inSaris = this.people.filter(({ inSari }) => inSari).length;
@@ -138,6 +185,29 @@ export class Pedestrians {
       count - inSaris,
     );
     this.saris = this.instances(createSariGeometry(material), material, inSaris);
+  }
+
+  /** Moves the walkers on by one fixed physics step. */
+  step(dt: number, scooter: Scooter): void {
+    for (const walkers of this.walks)
+      walkers.forEach((walker, i) => {
+        const { walk, collider, distance } = walker;
+        const target = desiredSpeed(walker, scooter.position);
+        const speed = approach(walker.speed, target, WALKING_ACCELERATION * dt);
+        const gap = (from: number, to: number) =>
+          Math.max(MathUtils.euclideanModulo(to - from, walk.length) - WALKING_GAP, 0);
+        const count = walkers.length;
+        const ahead = walkers[(i + 1) % count].distance;
+        const behind = walkers[(i + count - 1) % count].distance;
+        const moved = clamp(speed * dt, -gap(behind, distance), gap(distance, ahead));
+        walker.speed = moved / dt;
+        walker.moved = moved;
+        walker.distance += moved;
+        const { x, z, heading } = walk.at(walker.distance);
+        collider.x = x;
+        collider.z = z;
+        walker.heading = heading;
+      });
   }
 
   /**
@@ -170,13 +240,16 @@ export class Pedestrians {
   /**
    * Draws the people in view, and the shadows that fall into it. Call it once
    * camera and sun are in place.
+   * @param alpha How far time is between the last two physics steps, 0..1.
    * @param everything Draws everyone, to warm up the GPU.
    */
   render(
+    alpha: number,
     camera: PerspectiveCamera,
     lighting: GoldenHour,
     everything = false,
   ): void {
+    for (const walker of this.walkers) placeFigure(walker, alpha);
     this.sortByVisibility(camera, lighting, everything);
     const { casting, plain, bodies, shirts, saris } = this;
     for (const mesh of [bodies, shirts, saris]) mesh.count = 0;
@@ -190,6 +263,7 @@ export class Pedestrians {
       if (!mesh.visible) continue;
       mesh.instanceMatrix.needsUpdate = true;
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      if (mesh.morphTexture) mesh.morphTexture.needsUpdate = true;
     }
   }
 
@@ -254,8 +328,16 @@ export class Pedestrians {
       rotation,
       scale.setScalar(person.size * grown),
     );
-    add(bodies, matrix, person.skin);
-    add(person.inSari ? this.saris : this.shirts, matrix, person.clothes);
+    this.stance.morphTargetInfluences = person.strides;
+    this.add(bodies, person.skin);
+    this.add(person.inSari ? this.saris : this.shirts, person.clothes);
+  }
+
+  private add(mesh: InstancedMesh, color: Color): void {
+    const slot = mesh.count++;
+    mesh.setMatrixAt(slot, this.matrix);
+    mesh.setColorAt(slot, color);
+    mesh.setMorphAt(slot, this.stance);
   }
 
   private instances(
@@ -274,15 +356,40 @@ export class Pedestrians {
       mesh.onBeforeShadow = () => (mesh.count = mesh.userData.casting);
       mesh.onAfterShadow = () => (mesh.count = mesh.userData.count);
     }
+    // Makes room for the poses of all instances. Later on `count` varies, and
+    // three.js would allocate only as many as are being drawn at that moment.
+    this.stance.morphTargetInfluences = [0, 0];
+    mesh.setMorphAt(0, this.stance);
     this.object.add(mesh);
     return mesh;
   }
 }
 
-function add(mesh: InstancedMesh, matrix: Matrix4, color: Color): void {
-  const slot = mesh.count++;
-  mesh.setMatrixAt(slot, matrix);
-  mesh.setColorAt(slot, color);
+/** Walks on, unless the scooter is near: then it waits or steps away. */
+function desiredSpeed({ collider, heading }: Walker, scooter: Point): number {
+  const dx = scooter.x - collider.x;
+  const dz = scooter.z - collider.z;
+  const distance = Math.hypot(dx, dz);
+  if (distance > WAIT_DISTANCE) return WALKING_SPEED;
+  if (distance > BACKING_DISTANCE) return 0;
+  const isAhead = dx * Math.sin(heading) + dz * Math.cos(heading) >= 0;
+  return isAhead ? -BACKING_SPEED : BACKING_SPEED;
+}
+
+/** Puts a walker's figure between its last two steps, legs and all. */
+function placeFigure(walker: Walker, alpha: number): void {
+  const { walk, moved, speed, size, strides } = walker;
+  const distance = walker.distance - moved * (1 - alpha);
+  const { x, z, heading } = walk.at(distance);
+  walker.x = x;
+  walker.z = z;
+  walker.yaw = heading;
+  const phase = (distance / size) * STRIDE_PACE;
+  const swing =
+    Math.asin(STRIDE_SHARPNESS * Math.sin(phase)) / Math.asin(STRIDE_SHARPNESS);
+  const left = 0.5 + 0.5 * swing * Math.min(Math.abs(speed) / WALKING_SPEED, 1);
+  strides[0] = left;
+  strides[1] = 1 - left;
 }
 
 function nearest(people: readonly Person[], { x, z }: Point): Person {
@@ -290,10 +397,33 @@ function nearest(people: readonly Person[], { x, z }: Point): Person {
   return people.reduce((a, b) => (distance(b) < distance(a) ? b : a));
 }
 
-function placeGroups(world: NagpurWorld): Company[] {
-  const random = seededRandom(440012);
+function createPerson(
+  world: NagpurWorld,
+  { x, z }: Point,
+  yaw: number,
+  inSari: boolean,
+  random: () => number,
+): Person {
   const pick = (palette: readonly number[]) =>
     new Color(palette[Math.floor(random() * palette.length)]);
+  return {
+    x,
+    y: world.surfaceHeight(x, z),
+    z,
+    yaw,
+    size: (inSari ? 0.94 : 1.02) + (random() - 0.5) * 0.08,
+    inSari,
+    skin: pick(SKIN),
+    clothes: pick(inSari ? SARIS : SHIRTS),
+    stagger: 0,
+    awayX: 0,
+    awayZ: 0,
+    strides: [0, 0],
+  };
+}
+
+function placeGroups(world: NagpurWorld): Company[] {
+  const random = seededRandom(440012);
   let count = 0;
   const groups = GROUPS.map(([id, s, side, fromKerb, size]): Company => {
     const road = world.network.road(id);
@@ -305,19 +435,8 @@ function placeGroups(world: NagpurWorld): Company[] {
         x: x + Math.sin(angle) * CIRCLE,
         z: z + Math.cos(angle) * CIRCLE,
       };
-      const inSari = count++ % 2 === 1;
-      return {
-        ...spot,
-        y: world.surfaceHeight(spot.x, spot.z),
-        yaw: angle + Math.PI + (random() - 0.5) * 0.5,
-        size: (inSari ? 0.94 : 1.02) + (random() - 0.5) * 0.08,
-        inSari,
-        skin: pick(SKIN),
-        clothes: pick(inSari ? SARIS : SHIRTS),
-        stagger: 0,
-        awayX: 0,
-        awayZ: 0,
-      };
+      const yaw = angle + Math.PI + (random() - 0.5) * 0.5;
+      return createPerson(world, spot, yaw, count++ % 2 === 1, random);
     });
     const reach = CIRCLE + RADIUS;
     const collider: Collider =
@@ -330,4 +449,26 @@ function placeGroups(world: NagpurWorld): Company[] {
   return groups.filter(({ members }) =>
     members.every(({ x, z }) => world.isClear(x, z, RADIUS)),
   );
+}
+
+function placeWalkers(world: NagpurWorld): Walker[][] {
+  const random = seededRandom(440022);
+  return WALKS.map((plan) => {
+    const walk = new FootpathWalk(world.network, plan);
+    const spacing = walk.length / plan.people;
+    return Array.from({ length: plan.people }, (_, i): Walker => {
+      const distance = (i + random() * 0.5) * spacing;
+      const spot = walk.at(distance);
+      const { x, z, heading } = spot;
+      return {
+        ...createPerson(world, spot, heading, i % 2 === 1, random),
+        collider: { x, z, radius: RADIUS },
+        walk,
+        distance,
+        moved: 0,
+        heading,
+        speed: WALKING_SPEED,
+      };
+    });
+  });
 }

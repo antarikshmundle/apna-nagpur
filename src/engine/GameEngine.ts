@@ -377,7 +377,12 @@ export class GameEngine {
       lighting,
       everything,
     );
-    pedestrians.render(chase.camera, lighting, everything);
+    pedestrians.render(
+      accumulator / FIXED_STEP,
+      chase.camera,
+      lighting,
+      everything,
+    );
   }
 
   /** One fixed physics step, reporting what happened to the mission. */
@@ -390,6 +395,7 @@ export class GameEngine {
     for (let i = 0; i < passes; i++) mission.addStyle("pass");
     mission.crash("cow", this.cows.collide(scooter));
     if (this.carts.collide(scooter)) mission.addStyle("cart");
+    this.pedestrians.step(FIXED_STEP, scooter);
     // A bump into someone costs no poha.
     this.pedestrians.collide(scooter);
     // Walls last: whatever shoves the player, they stay on the map.
